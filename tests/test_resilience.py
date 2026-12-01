@@ -42,7 +42,7 @@ from src.scraper import ScrapingPausedError  # noqa: E402
 from tests import test_season_parse_once as site  # noqa: E402
 
 SCRAPER_CLS = sc.AniWorldScraper
-SERIES_PATH = "/anime/stream/"
+SERIES_PATH = "/anime/"
 HOST = sorted(VALID_SERIES_HOSTS)[0]
 
 
@@ -2270,8 +2270,8 @@ class TestAnAccountPageThatFailsIsNotAnEmptyOne(QuietCase):
     """
 
     PAGE = (
-        f"<html><body>{site.LOGGED_IN}<div class='seriesListContainer'>"
-        "<div><a href='/anime/stream/sub-a'><h3>Sub A</h3></a></div></div></body></html>"
+        f"<html><body>{site.LOGGED_IN}<div class='card cover-card'>"
+        "<a href='/anime/sub-a'></a><h6 class='show-title' title='Sub A'>Sub A</h6></div></body></html>"
     )
 
     def setUp(self):
@@ -2304,7 +2304,7 @@ class TestAnAccountPageThatFailsIsNotAnEmptyOne(QuietCase):
         def flaky(request):
             return answers.pop(0) if answers else httpx.Response(200, text=self.PAGE)
 
-        self.assertEqual([s["link"] for s in self._fetch(flaky)], ["/anime/stream/sub-a"])
+        self.assertEqual([s["link"] for s in self._fetch(flaky)], ["/anime/sub-a"])
 
 
 class TestTheStartupCheckKeepsThePasswordOffPlainHttp(QuietCase):

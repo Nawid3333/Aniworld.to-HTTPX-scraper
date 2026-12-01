@@ -24,14 +24,19 @@ import src.scraper as sc
 SCRAPER_CLS = sc.AniWorldScraper
 BASE = "https://aniworld.to"
 SLUG = "test-series"
-SERIES_URL = f"{BASE}/anime/stream/{SLUG}"
+SERIES_URL = f"{BASE}/anime/{SLUG}"
 
-# Seasons in the order _extract_season_links returns them: Filme always last.
+# Seasons in the order _extract_season_links returns them: Filme always last,
+# though the page lists it first, as season 0.
 SEASONS = {"1": (True, False, True), "2": (False, False), "Filme": (False,)}
 
 
+def season_number(season: str) -> str:
+    return "0" if season == "Filme" else season
+
+
 def season_path(season: str) -> str:
-    return f"/anime/stream/{SLUG}/" + ("filme" if season == "Filme" else f"staffel-{season}")
+    return f"/anime/{SLUG}/staffel-{season_number(season)}"
 
 
 def season_url(season: str) -> str:
@@ -39,7 +44,7 @@ def season_url(season: str) -> str:
 
 
 def episode_path(season: str, n: int) -> str:
-    return season_path(season) + (f"/film-{n}" if season == "Filme" else f"/episode-{n}")
+    return season_path(season) + f"/episode-{n}"
 
 
 def table(watched: tuple[bool, ...], links_to: str | None) -> str:
@@ -48,21 +53,24 @@ def table(watched: tuple[bool, ...], links_to: str | None) -> str:
     for n, seen in enumerate(watched, start=1):
         href = f' href="{episode_path(links_to, n)}"' if links_to is not None else ""
         rows.append(
-            f'<tr data-episode-id="{n}"{" class=seen" if seen else ""}>'
-            f'<meta itemprop="episodeNumber" content="{n}">'
-            f'<td class="seasonEpisodeTitle"><a{href}><strong>Episode {n}</strong></a></td></tr>'
+            f'<tr class="{"episode-row seen" if seen else "episode-row"}">'
+            f'<th class="episode-number-cell">{n}</th>'
+            f'<td class="episode-title-cell"><a{href}><strong class="episode-title-ger">Episode {n}</strong></a></td>'
+            "</tr>"
         )
-    return f'<table class="seasonEpisodesList"><tbody>{"".join(rows)}</tbody></table>'
+    return f'<table class="table episode-table"><tbody>{"".join(rows)}</tbody></table>'
 
 
 def page(body: str, account: str = "alice", logged_in: bool = True) -> str:
-    login = f'<div class="avatar"><a href="/user/profil/{account}">{account}</a></div>' if logged_in else ""
+    login = f'<form method="POST" action="/logout"></form><a href="/user/{account}">{account}</a>' if logged_in else ""
     return f"<html><body>{login}{body}</body></html>"
 
 
 def series_page(embedded: str, seasons=tuple(SEASONS), **kwargs) -> str:
-    nav = "".join(f'<li><a href="{season_path(n)}">{n}</a></li>' for n in seasons)
-    return page(f'<h1 class="fw-bold">Test Series</h1><div id="stream"><ul>{nav}</ul></div>{embedded}', **kwargs)
+    # Season 0 (Filme) first, as the site lists it.
+    ordered = sorted(seasons, key=lambda n: n != "Filme")
+    pills = "".join(f'<a data-season-pill="{season_number(n)}" href="{season_path(n)}">{n}</a>' for n in ordered)
+    return page(f'<h1 class="fw-bold">Test Series</h1><div id="season-nav">{pills}</div>{embedded}', **kwargs)
 
 
 def season_pages(seasons=None) -> dict:
@@ -88,8 +96,8 @@ class _Client:
         self.requests[url] = self.requests.get(url, 0) + 1
         if url == SERIES_URL:
             return _Response(self.series)
-        last = url.rstrip("/").rsplit("/", 1)[1]
-        body = self.seasons["Filme" if last == "filme" else last.replace("staffel-", "")]
+        number = url.rstrip("/").rsplit("/", 1)[1].replace("staffel-", "")
+        body = self.seasons["Filme" if number == "0" else number]
         if isinstance(body, BaseException):
             raise body
         return _Response(body)
@@ -103,7 +111,7 @@ def _scrape(client, account=None, reuse=True, relogin=None):
     scraper._account_name = account
     if relogin is not None:
         scraper._relogin_shared_client = relogin  # type: ignore[method-assign]
-    info = {"url": SERIES_URL, "link": f"/anime/stream/{SLUG}", "title": "Test Series"}
+    info = {"url": SERIES_URL, "link": f"/anime/{SLUG}", "title": "Test Series"}
     with (
         mock.patch.object(sc, "_ANON_REREAD_DELAY", (0.0, 0.0)),
         mock.patch.object(sc, "_shown_season", sc._shown_season if reuse else lambda *_: None),
@@ -174,7 +182,7 @@ class TestAnythingUnsureFetchesEverySeason(unittest.TestCase):
         self.assert_fetched_every_season(_Client(series_page(table(SEASONS["1"], links_to="9")), season_pages()))
 
     def test_a_table_that_fails_the_season_login_check(self):
-        # The series page reads as logged in, but its profile link names
+        # The series page reads as logged in, but its account link names
         # someone else: every season page would be refused for that, so the
         # series page's table is refused too.
         series = series_page(table((False, False, False), links_to="1"), account="bob")
@@ -194,7 +202,7 @@ class TestAnythingUnsureFetchesEverySeason(unittest.TestCase):
         self.assertFalse(scraper._any_season_logged_out(pages))
 
     def test_an_empty_table(self):
-        empty = '<table class="seasonEpisodesList"><tbody></tbody></table>' + f'<a href="{episode_path("1", 1)}">x</a>'
+        empty = '<table class="table episode-table"><tbody></tbody></table>' + f'<a href="{episode_path("1", 1)}">x</a>'
         self.assert_fetched_every_season(_Client(series_page(empty), season_pages()))
 
     def test_no_table_at_all(self):
@@ -238,7 +246,7 @@ class TestShownSeason(unittest.TestCase):
         self.assertEqual(self.shown([episode_path("1", 3)]), 0)
         self.assertEqual(self.shown([episode_path("11", 3)]), 1)
 
-    def test_film_links_name_the_filme_season(self):
+    def test_season_0_episode_links_name_the_filme_season(self):
         self.assertEqual(self.shown([episode_path("Filme", 1), BASE + episode_path("Filme", 2)]), 2)
 
     def test_season_links_that_are_not_episode_links_are_ignored(self):

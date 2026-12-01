@@ -8,7 +8,6 @@ scrapers; only this adapter differs.
 from src.scraper import (  # noqa: E402
     _check_error_page,
     _detect_subscription_status,
-    _extract_alt_titles,
     _extract_season_links,
     _extract_title,
     _is_logged_in,
@@ -18,19 +17,21 @@ from src.scraper import (  # noqa: E402
 )
 
 SCRAPER_CLASS_NAME = "AniWorldScraper"
-SLUG_RE = r"/anime/stream/([^/?#]+)"
-SERIES_PATH = "/anime/stream/{slug}"
+# /anime/<slug> since the site's relaunch on 2026-12-01; the index may still
+# hold the older /anime/stream/<slug>, which the site redirects.
+SLUG_RE = r"/anime/(?:stream/)?([^/?#]+)"
+SERIES_PATH = "/anime/{slug}"
 CATALOGUE_PATH = "/animes"
 
 # ── Live site check (tests/site_check.py) ──────────────────────────────────
-# The login form fields _login_client posts (it also sends autoLogin=on,
-# which the site accepts without a matching field).
+# The login form fields _login_client posts. It also sends the form's CSRF
+# token (_token), which every login form carries, so it is not listed here.
 LOGIN_FIELDS = ("email", "password")
 # Read by config.config; set as repository secrets for the monthly workflow.
 CREDENTIAL_VARS = ("ANIWORLD_EMAIL", "ANIWORLD_PASSWORD")
 # Long-running series that should outlive any one check. A slug that has
 # gone is skipped, and series linked from the home page are tried after these.
-PROBE_SLUGS = ("one-piece", "naruto", "jujutsu-kaisen")
+PROBE_SLUGS = ("one-piece", "naruto", "jujutsu-kaisen-anime")
 # The index held 2,490 series in September 2026. Far below that, the
 # catalogue parse is losing series rather than the site shrinking.
 MIN_CATALOGUE = 1500
@@ -58,7 +59,6 @@ def parse_all(html: str, slug: str, base_url: str) -> dict:
         "is_logged_in": _is_logged_in(doc),
         "error_page": _check_error_page(doc),
         "title": _extract_title(doc),
-        "alt_titles": _extract_alt_titles(doc),
         "subscribed": subscribed,
         "watchlist": watchlist,
         "season_links": [list(x) for x in _extract_season_links(doc, slug, base_url)],

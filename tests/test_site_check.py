@@ -30,13 +30,14 @@ SERIES_PATH = fixture_spec.SERIES_PATH.format(slug=fixture_spec.PROBE_SLUGS[0])
 ACCOUNT_PATHS = ("/account/subscribed", "/account/watchlist")
 ACCOUNT_NAME = "SecretAccountName"
 
-# The logged-in chrome: the avatar's profile link _is_logged_in looks for,
-# which carries the account name the report must never repeat.
-CHROME = f'<div class="avatar"><a href="/user/profil/{ACCOUNT_NAME}">{ACCOUNT_NAME}</a></div>'
+# The logged-in chrome: the logout form _is_logged_in looks for, and the
+# /user/<name> link that carries the account name the report must never
+# repeat. This is the template since the site's 2026-12-01 relaunch.
+CHROME = f'<form method="POST" action="/logout"></form><a href="/user/{ACCOUNT_NAME}">{ACCOUNT_NAME}</a>'
 
-LOGIN = """<html><body><form action="/login" method="post">
-<input type="email" name="email"><input type="password" name="password">
-<input type="checkbox" name="autoLogin"></form></body></html>"""
+LOGIN = """<html><body><form method="POST" action="/login">
+<input type="hidden" name="_token" value="csrf-token">
+<input type="email" name="email"><input type="password" name="password"></form></body></html>"""
 
 
 def season_path(series_path: str) -> str:
@@ -44,40 +45,41 @@ def season_path(series_path: str) -> str:
 
 
 def films_path(series_path: str) -> str:
-    """The season the check should try last: films and specials."""
-    return f"{series_path}/filme"
+    """The season the check should try last: films and specials (season 0)."""
+    return f"{series_path}/staffel-0"
 
 
 def series_page(series_path: str) -> str:
     return f"""<html><head><title>One Piece</title></head><body>{{chrome}}
-<h1 itemprop="name"><span>One Piece</span></h1>
-<div id="stream"><ul>
-<li><a href="{films_path(series_path)}">Filme</a></li>
-<li><a href="{season_path(series_path)}">1</a></li>
-</ul></div>{{buttons}}</body></html>"""
+<h1 class="series-hero__title fw-bold">One Piece</h1>
+<nav id="season-nav">
+<a data-season-pill="0" href="{films_path(series_path)}">Filme</a>
+<a data-season-pill="1" href="{season_path(series_path)}">1</a>
+</nav>{{buttons}}</body></html>"""
 
 
 SERIES_WITHOUT_SEASONS = (
-    series_page(SERIES_PATH).replace('id="stream"', 'id="stream-v2"').replace("staffel-", "season/")
+    series_page(SERIES_PATH).replace("data-season-pill", "data-season").replace("staffel-", "season/")
 )
 
-BUTTONS = """<div class="add-series" data-series-favourite="0" data-series-watchlist="1"></div>
-<ul><li class="setFavourite"></li><li class="setWatchlist true"></li></ul>"""
+BUTTONS = """<button class="series-tile js-action-btn" data-type="favorite" data-active="0"></button>
+<button class="series-tile js-action-btn is-active" data-type="watchlater" data-active="1"></button>"""
 
-SEASON = """<html><body>{chrome}<table class="seasonEpisodesList"><tbody>
-<tr data-episode-id="11"><td><meta itemprop="episodeNumber" content="1"></td>
-<td class="seasonEpisodeTitle"><a href="#"><strong>Ich bin Ruffy</strong><span>I'm Luffy</span></a></td></tr>
-<tr data-episode-id="12"><td><meta itemprop="episodeNumber" content="2"></td>
-<td class="seasonEpisodeTitle"><a href="#"><strong>Der Schwertkämpfer</strong><span>The Swordsman</span></a></td></tr>
+SEASON = """<html><body>{chrome}<table class="table episode-table"><tbody>
+<tr class="episode-row"><th class="episode-number-cell">1</th><td class="episode-title-cell">
+<strong class="episode-title-ger">Ich bin Ruffy</strong><span class="episode-title-eng">I'm Luffy</span></td></tr>
+<tr class="episode-row"><th class="episode-number-cell">2</th><td class="episode-title-cell">
+<strong class="episode-title-ger">Der Schwertkämpfer</strong>
+<span class="episode-title-eng">The Swordsman</span></td></tr>
 </tbody></table></body></html>"""
 
-SEASON_WITHOUT_TITLES = SEASON.replace("seasonEpisodeTitle", "episodeName")
+SEASON_WITHOUT_TITLES = SEASON.replace("episode-title-ger", "title-de").replace("episode-title-eng", "title-en")
 
-CATALOGUE = """<html><body>{chrome}<div id="seriesContainer"><ul>
-<li><a href="/anime/stream/one-piece">One Piece</a></li>
-<li><a href="/anime/stream/naruto">Naruto</a></li>
-<li><a href="/anime/stream/waldern">Wäldern</a></li>
-</ul></div></body></html>"""
+CATALOGUE = """<html><body>{chrome}<ul>
+<li class="series-item" data-search="one piece"><a href="/anime/one-piece">One Piece</a></li>
+<li class="series-item" data-search="naruto"><a href="/anime/naruto">Naruto</a></li>
+<li class="series-item" data-search="wäldern"><a href="/anime/waldern">Wäldern</a></li>
+</ul></body></html>"""
 
 # ── The same in every scraper ───────────────────────────────────────────────
 SEASON_PATH = season_path(SERIES_PATH)

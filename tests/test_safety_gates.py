@@ -125,7 +125,7 @@ class EpisodeMismatchDialogTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         entry = series("A", slug="a")
-        entry["url"] = entry["link"] = "/anime/stream/a"
+        entry["url"] = entry["link"] = "/anime/a"
         self.old_data = {"A": entry}
 
     def _run(self, mismatches, *answers):
@@ -154,7 +154,7 @@ class EpisodeMismatchDialogTests(unittest.TestCase):
         proceed, data = self._run([_mismatch("critical")], "2")
         self.assertFalse(proceed)
         assert data is not None
-        self.assertEqual(data["urls"], ["https://mirror.example/anime/stream/a"])
+        self.assertEqual(data["urls"], ["https://mirror.example/anime/a"])
         self.assertEqual(data["titles"], ["A"])
         self.assertIs(data["series"]["A"], self.old_data["A"])
 
@@ -233,15 +233,16 @@ class DuplicateSlugPromptTests(unittest.TestCase):
         self.assertEqual(_titles_on_disk(path), ["A1", "A2", "B1", "B2"])
 
 
-CATALOGUE = """<html><body><div class="avatar"><a href="/user/profil/me">me</a></div>
-<div id="seriesContainer"><ul>
-<li><a href="/anime/stream/waldern" data-alternative-title="The Missing Girl">Wäldern</a></li>
-<li><a href="/anime/stream/wldern">Wäldern</a></li>
-<li><a href="/anime/stream/25%20Years%20of%20You">25 Years of You</a></li>
-<li><a href="/anime/stream/25%20years%20of%20you">25 Years of You</a></li>
-<li><a href="/anime/stream/dark/staffel-1">Dark Staffel 1</a></li>
-</ul></div>
-<nav><a href="/anime/stream/from-the-menu">From The Menu</a></nav>
+LOGGED_IN = '<form method="POST" action="/logout"></form><a href="/user/me">me</a>'
+CATALOGUE = f"""<html><body>{LOGGED_IN}
+<ul class="series-list">
+<li class="series-item" data-search="wäldern the missing girl"><a href="/anime/waldern">Wäldern</a></li>
+<li class="series-item" data-search="wäldern"><a href="/anime/wldern">Wäldern</a></li>
+<li class="series-item"><a href="/anime/25%20Years%20of%20You">25 Years of You</a></li>
+<li class="series-item"><a href="/anime/25%20years%20of%20you">25 Years of You</a></li>
+<li class="series-item"><a href="/anime/dark/staffel-1">Dark Staffel 1</a></li>
+</ul>
+<nav><a href="/anime/from-the-menu">From The Menu</a></nav>
 </body></html>"""
 
 
@@ -263,23 +264,24 @@ class CatalogueParseTests(unittest.TestCase):
         self.links = [s["link"] for s in self.catalogue]
 
     def test_two_series_sharing_a_title_are_both_listed(self):
-        self.assertIn("/anime/stream/waldern", self.links)
-        self.assertIn("/anime/stream/wldern", self.links)
+        self.assertIn("/anime/waldern", self.links)
+        self.assertIn("/anime/wldern", self.links)
 
     def test_one_series_spelled_two_ways_is_listed_once(self):
-        self.assertEqual([link for link in self.links if "25" in link], ["/anime/stream/25%20Years%20of%20You"])
+        self.assertEqual([link for link in self.links if "25" in link], ["/anime/25%20Years%20of%20You"])
 
     def test_only_the_catalogue_list_is_read_and_season_pages_are_not_series(self):
         self.assertEqual(len(self.catalogue), 3)
-        self.assertNotIn("/anime/stream/from-the-menu", self.links)
+        self.assertNotIn("/anime/from-the-menu", self.links)
 
     def test_alternative_titles_come_from_the_search_attribute(self):
-        waldern = next(s for s in self.catalogue if s["link"] == "/anime/stream/waldern")
-        self.assertEqual(waldern.get("alt_titles"), ["The Missing Girl"])
+        # The site lowercases every term; the main title is cut off the first.
+        waldern = next(s for s in self.catalogue if s["link"] == "/anime/waldern")
+        self.assertEqual(waldern.get("alt_titles"), ["the missing girl"])
 
     def test_a_logged_out_page_is_refused_rather_than_read_as_empty(self):
         with self.assertRaises(RuntimeError):
-            _parse_catalogue(CATALOGUE.replace('<div class="avatar"><a href="/user/profil/me">me</a></div>', ""))
+            _parse_catalogue(CATALOGUE.replace(LOGGED_IN, ""))
 
 
 class AccountScopeVanishedTests(unittest.TestCase):

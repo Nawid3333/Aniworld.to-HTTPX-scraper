@@ -3,8 +3,8 @@
 Two halves of this program learn a series' slug from different places. The
 catalogue side reads the href the site prints; the index side reads whatever
 was stored when the series was first scraped. Those are the same identifier,
-but not always the same bytes: aniworld.to serves "/anime/stream/One%20Piece" in
-one list and "/anime/stream/one%20piece" in another, and a percent escape
+but not always the same bytes: aniworld.to serves "/anime/One%20Piece" in
+one list and "/anime/one%20piece" in another, and a percent escape
 can arrive decoded on one side and encoded on the other.
 
 Comparing them raw is how a series that is plainly on the site lands on the

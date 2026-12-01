@@ -53,19 +53,19 @@ class TestCheckpoint:
         assert scraper.completed_links == set()
 
     def test_a_saved_checkpoint_round_trips(self, scraper):
-        scraper.completed_links = {"/anime/stream/a", "/anime/stream/b"}
+        scraper.completed_links = {"/anime/a", "/anime/b"}
         scraper._checkpoint_mode = "all"
         scraper.save_checkpoint()
 
         fresh = Scraper()
         fresh.checkpoint_file = scraper.checkpoint_file
         assert fresh.load_checkpoint() is True
-        assert fresh.completed_links == {"/anime/stream/a", "/anime/stream/b"}
+        assert fresh.completed_links == {"/anime/a", "/anime/b"}
         assert fresh._checkpoint_mode == "all"
 
     def test_series_data_is_only_stored_when_asked_for(self, scraper):
         """The frequent writer omits the payload; the final one includes it."""
-        scraper.completed_links = {"/anime/stream/a"}
+        scraper.completed_links = {"/anime/a"}
         scraper.series_data = [{"title": "Alpha"}]
 
         def stored() -> dict:
@@ -85,9 +85,21 @@ class TestCheckpoint:
     def test_a_legacy_bare_list_checkpoint_still_loads(self, scraper):
         """Older runs wrote a plain list of links."""
         with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
-            json.dump(["/anime/stream/a"], fh)
+            json.dump(["/anime/a"], fh)
         assert scraper.load_checkpoint() is True
-        assert scraper.completed_links == {"/anime/stream/a"}
+        assert scraper.completed_links == {"/anime/a"}
+
+    def test_a_checkpoint_from_before_the_relaunch_resumes_in_the_current_form(self, scraper):
+        """Links saved as /anime/<slug> must still match this run's /anime/<slug>.
+
+        Left as they were, a paused run resumed after the 2026-12-01 relaunch
+        would match none of the catalogue's links and scrape everything again.
+        """
+        with open(scraper.checkpoint_file, "w", encoding="utf-8") as fh:
+            json.dump({"completed_links": ["/anime/stream/a", "/anime/b"], "mode": "all"}, fh)
+        assert scraper.load_checkpoint() is True
+        assert scraper.completed_links == {"/anime/a", "/anime/b"}
+        assert scraper._filter_completed([{"link": "/anime/a"}, {"link": "/anime/c"}]) == [{"link": "/anime/c"}]
 
     def test_a_corrupt_checkpoint_does_not_abort_the_run(self, scraper):
         """Resuming is an optimisation; a bad file must cost the resume, not the run."""
@@ -96,7 +108,7 @@ class TestCheckpoint:
         assert scraper.load_checkpoint() is False
 
     def test_clearing_removes_the_file_and_is_safe_to_repeat(self, scraper):
-        scraper.completed_links = {"/anime/stream/a"}
+        scraper.completed_links = {"/anime/a"}
         scraper.save_checkpoint()
         scraper.clear_checkpoint()
         assert not os.path.exists(scraper.checkpoint_file)
@@ -106,7 +118,7 @@ class TestCheckpoint:
         """main.py asks this before deciding whether to offer a resume."""
         assert Scraper.get_checkpoint_mode(str(tmp_path)) is None
         scraper._checkpoint_mode = "new_only"
-        scraper.completed_links = {"/anime/stream/a"}
+        scraper.completed_links = {"/anime/a"}
         scraper.save_checkpoint()
         assert Scraper.get_checkpoint_mode(str(tmp_path)) == "new_only"
 
@@ -123,7 +135,7 @@ class TestFailedSeries:
         assert scraper.load_failed_series() == []
 
     def test_failures_round_trip(self, scraper):
-        scraper.failed_links = [{"url": "https://x/anime/stream/a", "title": "A", "reason": "timeout"}]
+        scraper.failed_links = [{"url": "https://x/anime/a", "title": "A", "reason": "timeout"}]
         scraper.save_failed_series()
         assert [entry["title"] for entry in scraper.load_failed_series()] == ["A"]
 
@@ -144,7 +156,7 @@ class TestFailedSeries:
         that is the primitive all three scrapers share; their save_* wrappers
         deliberately differ (S.to is merge-only and takes no replace flag).
         """
-        scraper.failed_links = [{"url": "https://x/anime/stream/a", "title": "A", "reason": "timeout"}]
+        scraper.failed_links = [{"url": "https://x/anime/a", "title": "A", "reason": "timeout"}]
         scraper.save_failed_series()
         assert os.path.exists(scraper.failed_file)
         with scraper._lock:
@@ -159,13 +171,13 @@ class TestIgnoredSeries:
 
     def test_slugs_are_extracted_from_ignored_urls(self, scraper):
         with open(scraper.ignore_file, "w", encoding="utf-8") as fh:
-            json.dump([{"url": "https://x/anime/stream/naruto"}, {"url": "https://x/anime/stream/bleach"}], fh)
+            json.dump([{"url": "https://x/anime/naruto"}, {"url": "https://x/anime/bleach"}], fh)
         assert scraper.get_ignored_slugs() == {"naruto", "bleach"}
 
     def test_an_unparseable_url_does_not_become_a_slug(self, scraper):
         """'unknown' must never end up in the set and silently ignore a real series."""
         with open(scraper.ignore_file, "w", encoding="utf-8") as fh:
-            json.dump([{"url": "not-a-url"}, {"url": "https://x/anime/stream/naruto"}], fh)
+            json.dump([{"url": "not-a-url"}, {"url": "https://x/anime/naruto"}], fh)
         assert scraper.get_ignored_slugs() == {"naruto"}
 
     def test_a_corrupt_ignore_file_ignores_nothing(self, scraper):
@@ -201,18 +213,18 @@ class TestPauseFile:
 
 class TestFilterCompleted:
     def test_nothing_completed_returns_the_list_unchanged(self, scraper):
-        series_list = [{"link": "/anime/stream/a"}, {"link": "/anime/stream/b"}]
+        series_list = [{"link": "/anime/a"}, {"link": "/anime/b"}]
         assert scraper._filter_completed(series_list) == series_list
 
     def test_completed_entries_are_dropped(self, scraper):
-        scraper.completed_links = {"/anime/stream/a"}
-        remaining = scraper._filter_completed([{"link": "/anime/stream/a"}, {"link": "/anime/stream/b"}])
-        assert [entry["link"] for entry in remaining] == ["/anime/stream/b"]
+        scraper.completed_links = {"/anime/a"}
+        remaining = scraper._filter_completed([{"link": "/anime/a"}, {"link": "/anime/b"}])
+        assert [entry["link"] for entry in remaining] == ["/anime/b"]
 
     def test_everything_completed_returns_none_to_stop_the_run(self, scraper):
         """None is the signal that there is no work left, not an error."""
-        scraper.completed_links = {"/anime/stream/a"}
-        assert scraper._filter_completed([{"link": "/anime/stream/a"}]) is None
+        scraper.completed_links = {"/anime/a"}
+        assert scraper._filter_completed([{"link": "/anime/a"}]) is None
 
 
 # ── Retry-After parsing ─────────────────────────────────────────────────────

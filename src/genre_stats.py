@@ -88,59 +88,86 @@ def normalize_genre_key(value: object) -> str:
 # ── Site-specific parser ────────────────────────────────────────────────────
 # The only part of this module that differs between the three scrapers.
 
-# lxml translations of the CSS this module used to hand to BeautifulSoup.
-# The genre scan runs once per series page, so it rides the same tree the
-# title and login checks use rather than building a second one.
-_XP_GENRE_ITEMS = f".//div[{_has_class_xpath('genres')}]//li"
-_XP_HIDDEN_BUTTON = f".//button[{_has_class_xpath('hiddenArea')}]"
-_XP_GENRE_ANCHOR = ".//a[@itemprop='genre']"
+# Since the site's relaunch on 2026-12-01 the genres are links in the series
+# header's [data-genre-list] block. It is rendered twice (desktop and mobile),
+# so only the first is read; the tail of a long list sits in a
+# span[data-genre-extra] behind a "+N" button[data-genre-more]. The languages
+# the old genre box listed alongside the genres (Ger, GerSub, EngSub) are
+# chips of their own now, a.lang-chip in .series-hero__langs, still linking
+# /genre/ger, /genre/gersub and /genre/engsub.
+_XP_GENRE_LIST = ".//*[@data-genre-list]"
+_XP_GENRE_ANCHORS = ".//a[starts-with(@href, '/genre/')]"
+_XP_HIDDEN_ANCHORS = ".//*[@data-genre-extra]//a[starts-with(@href, '/genre/')]"
+_XP_GENRE_MORE = ".//*[@data-genre-more]"
+_XP_LANGUAGE_GENRES = f".//*[{_has_class_xpath('series-hero__langs')}]//a[starts-with(@href, '/genre/')]"
+
+# The old pages spelled umlauts out in their genre links (/genre/komoedie),
+# the new ones drop them (/genre/komodie). The stored genre lists use the old
+# keys, so a genre whose new link is its name minus the umlauts is keyed by
+# its name spelled the old way. Anything else keeps the link's own key.
+_UMLAUTS_SPELLED = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ß": "ss"})
+_UMLAUTS_DROPPED = str.maketrans({"ä": "a", "ö": "o", "ü": "u", "Ä": "A", "Ö": "O", "Ü": "U", "ß": "ss"})
+_UMLAUTS_DROPPED_SHARP_S = str.maketrans({"ä": "a", "ö": "o", "ü": "u", "Ä": "A", "Ö": "O", "Ü": "U", "ß": "s"})
+
+
+def _genre_key(href: str, label: str) -> str:
+    """The stored key for one genre link; see _UMLAUTS_SPELLED."""
+    href_key = normalize_genre_key(href)
+    if not label:
+        return href_key
+    spelled = normalize_genre_key(label.translate(_UMLAUTS_SPELLED))
+    if not href_key:
+        return spelled
+    if href_key == spelled:
+        return href_key
+    dropped = {
+        normalize_genre_key(label.translate(_UMLAUTS_DROPPED)),
+        normalize_genre_key(label.translate(_UMLAUTS_DROPPED_SHARP_S)),
+    }
+    return spelled if href_key in dropped else href_key
 
 
 def _scan_genre_block(doc) -> tuple[list[tuple[str, str]], int, int, int | None]:
-    """One traversal of div.genres li -> (genres, visible, raw_anchors, hidden).
+    """One traversal of the genre block -> (genres, visible, raw_anchors, hidden).
 
-    extract_genres() and the truncation check used to each run their own
-    select() pass over the same block -- three passes over the same handful
-    of elements for every one of ~2,462 pages. Measured not to matter (a
-    profiled live run put parse at 9.9% of wall time against 90.1% network,
-    this project's usual story -- see PhaseProfiler in scraper.py), but doing
-    it in one pass is free and is what "iterate once" means in practice.
+    `genres` is [(key, label), ...]: the genre links in page order, then the
+    language chips. The three counts cover the genre links only -- they feed
+    _check_truncation, which compares the links found against what the "+N"
+    button says it hides.
     """
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
-    visible = 0
-    raw_anchors = 0
+    block = _first(doc, _XP_GENRE_LIST)
+    anchors = block.xpath(_XP_GENRE_ANCHORS) if block is not None else []
+    hidden_count = len(block.xpath(_XP_HIDDEN_ANCHORS)) if block is not None else 0
+    raw_anchors = len(anchors)
+    visible = raw_anchors - hidden_count
     hidden: int | None = None
-    past_button = False
-    for element in doc.xpath(_XP_GENRE_ITEMS):
-        button = _first(element, _XP_HIDDEN_BUTTON)
-        if button is not None:
-            past_button = True
-            match = _DIGITS_RE.search("".join(button.itertext()))
-            hidden = int(match.group(1)) if match else None
-            continue
-        anchor = _first(element, _XP_GENRE_ANCHOR)
-        if anchor is None:
-            continue
-        raw_anchors += 1
-        if not past_button:
-            visible += 1
+    button = _first(block, _XP_GENRE_MORE) if block is not None else None
+    if button is not None:
+        match = _DIGITS_RE.search("".join(button.itertext()))
+        hidden = int(match.group(1)) if match else None
+    for anchor in anchors:
         label = _stripped_text(anchor)
-        key = normalize_genre_key(str(anchor.get("href", "") or "")) or normalize_genre_key(label)
+        key = _genre_key(str(anchor.get("href", "") or ""), label)
         if key and key not in seen:
             seen.add(key)
             out.append((key, label or key))
+    for chip in doc.xpath(_XP_LANGUAGE_GENRES):
+        key = normalize_genre_key(str(chip.get("href", "") or ""))
+        label = str(chip.get("title") or "").strip() or key
+        if key and key not in seen:
+            seen.add(key)
+            out.append((key, label))
     return out, visible, raw_anchors, hidden
 
 
 def extract_genres(doc) -> list[tuple[str, str]]:
     """Return [(key, label), ...] for every genre on a series page.
 
-    Selecting anchors by ``itemprop`` (inside _scan_genre_block) reaches past
-    the "+ N" button that sits *mid-list* inside the <ul>: aniworld hides the
-    tail of a long genre list with CSS, but every genre is present in the
-    HTML. Iterating <li> elements' text instead would return "+ 2" as a genre
-    and drop the ones after it.
+    The hidden tail of a long list is still in the HTML (inside
+    span[data-genre-extra]), so one selector over the block reaches every
+    genre; the "+N" button is not a link and is never read as one.
     """
     return _scan_genre_block(doc)[0]
 

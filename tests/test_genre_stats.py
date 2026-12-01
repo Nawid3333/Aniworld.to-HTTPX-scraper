@@ -30,12 +30,14 @@ from src.scraper import _extract_title, _has_class_xpath, make_doc  # noqa: E402
 
 PAGE_DIR = Path(__file__).resolve().parent / "fixtures" / "pages"
 
-# The genre anchors and the "+ N" button, interleaved in document order --
-# an XPath union, which is what a CSS selector list means. Order is the whole
-# point: this test counts anchors up to the button to learn what the page
-# considers visible.
-_GENRE_LI = f".//div[{_has_class_xpath('genres')}]//li"
-_XP_GENRE_OR_BUTTON = f"{_GENRE_LI}//a[@itemprop='genre'] | {_GENRE_LI}//button[{_has_class_xpath('hiddenArea')}]"
+# The first genre block's links that are shown without pressing "+N" (the
+# rest sit inside span[data-genre-extra]), and the language chips, which are
+# genres too (/genre/ger, /genre/gersub, /genre/engsub) but not part of the
+# block the "+N" count describes.
+_XP_VISIBLE_GENRES = (
+    "(.//*[@data-genre-list])[1]//a[starts-with(@href, '/genre/')][not(ancestor::*[@data-genre-extra])]"
+)
+_XP_LANGUAGE_GENRES = f".//*[{_has_class_xpath('series-hero__langs')}]//a[starts-with(@href, '/genre/')]"
 
 
 def load_page(name):
@@ -54,8 +56,8 @@ def series_entry(total, watched, slug):
     episodes = [{"number": n + 1, "watched": n < watched} for n in range(total)]
     return {
         "title": slug,
-        "link": f"/anime/stream/{slug}",
-        "url": f"https://aniworld.to/anime/stream/{slug}",
+        "link": f"/anime/{slug}",
+        "url": f"https://aniworld.to/anime/{slug}",
         "seasons": [{"season": "1", "episodes": episodes}],
     }
 
@@ -75,7 +77,7 @@ class TestHiddenGenresAreCaptured(unittest.TestCase):
             self.skipTest("one-piece fixture not captured")
         keys = keys_of(doc)
         self.assertEqual(len(keys), 11, f"expected 11 genres, got {keys}")
-        self.assertIn("komoedie", keys, "a genre after the '+ 4' button was dropped")
+        self.assertIn("komoedie", keys, "a genre after the '+N' button was dropped")
 
     def test_bleach_yields_every_genre_including_the_hidden_two(self):
         doc = load_page("bleach")
@@ -103,13 +105,10 @@ class TestHiddenGenresAreCaptured(unittest.TestCase):
             hidden = genre_stats._hidden_genre_count(doc)
             if hidden is None:
                 continue
-            visible = 0
-            for el in doc.xpath(_XP_GENRE_OR_BUTTON):
-                if el.tag == "button":
-                    break
-                visible += 1
+            visible = len(doc.xpath(_XP_VISIBLE_GENRES))
+            languages = len(doc.xpath(_XP_LANGUAGE_GENRES))
             with self.subTest(page=name):
-                self.assertEqual(len(extract_genres(doc)), visible + hidden)
+                self.assertEqual(len(extract_genres(doc)), visible + hidden + languages)
 
     def test_no_upper_bound_is_assumed(self):
         """Fixtures sample the site; they do not specify it."""

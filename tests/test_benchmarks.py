@@ -135,7 +135,7 @@ def test_series_page_parse_and_extract(bench):
         _check_error_page(doc)
         _is_logged_in(doc)
         _extract_title(doc)
-        _extract_alt_titles(doc)
+        _extract_alt_titles("one piece op, wan pisu, 海贼王", "One Piece")
         _detect_subscription_status(doc)
         _extract_season_links(doc, "one-piece", "https://aniworld.to")
 

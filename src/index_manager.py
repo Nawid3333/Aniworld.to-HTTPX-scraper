@@ -31,16 +31,23 @@ logger = logging.getLogger(__name__)
 # Pre-compiled regex for season number extraction
 _SEASON_NUMBER_RE = re.compile(r"(staffel|season|s)\s*(\d+)", re.IGNORECASE)
 
-# Pre-compiled regex for valid aniworld.to series path
+# Pre-compiled regex for valid aniworld.to series path: /anime/<slug> since
+# the site's relaunch on 2026-12-01, /anime/stream/<slug> before it.
 # Unanchored so URLs with trailing /staffel-N or /episode-N segments are accepted.
-_VALID_SERIES_PATH_RE = re.compile(r"/anime/stream/[^/]+")
+_VALID_SERIES_PATH_RE = re.compile(r"/anime/(?:stream/)?[^/]+")
+# The pre-relaunch forms, rewritten to the current ones when the index is
+# loaded (see _current_address): the series path, and the movies season,
+# which was /filme and is now season 0.
+_OLD_SERIES_PATH_RE = re.compile(r"/anime/stream/([^/?#]+)")
+# Only a /filme below a series: a series whose slug is "filme" stays itself.
+_OLD_FILME_PATH_RE = re.compile(r"(/anime/[^/?#]+)/filme/?$")
 
 
 def _is_valid_series_url(url):
     """Check if a URL is a valid aniworld.to series URL or relative path.
 
     Rejects dangerous schemes (javascript:, data:, file://) and
-    allows only configured aniworld.to-compatible hosts and /anime/stream/... paths.
+    allows only configured aniworld.to-compatible hosts and /anime/... paths.
     """
     if not url or not isinstance(url, str):
         return False
@@ -82,6 +89,36 @@ def _series_path_of(url):
     if parsed.scheme not in ("http", "https"):
         return None
     return parsed.path if _VALID_SERIES_PATH_RE.match(parsed.path) else None
+
+
+def _current_address(series):
+    """Rewrite an entry's pre-relaunch addresses to the current form; True if any changed.
+
+    aniworld.to moved its pages on 2026-12-01: /anime/stream/<slug> became
+    /anime/<slug> and the movies season's /filme page became /staffel-0. Only
+    the path changes -- the slug, and so the series, stays the same -- and the
+    site redirects every old address to its new one. The series URL and link
+    and every season URL are rewritten, so the next save stores the index in
+    the form this program now builds and compares.
+    """
+    changed = False
+
+    def current(value):
+        nonlocal changed
+        if not isinstance(value, str) or "/anime/stream/" not in value:
+            return value
+        new_value = _OLD_SERIES_PATH_RE.sub(r"/anime/\1", value, count=1)
+        new_value = _OLD_FILME_PATH_RE.sub(r"\1/staffel-0", new_value)
+        changed = changed or new_value != value
+        return new_value
+
+    for field in ("url", "link"):
+        if field in series:
+            series[field] = current(series[field])
+    for season in series.get("seasons") or []:
+        if isinstance(season, dict) and "url" in season:
+            season["url"] = current(season["url"])
+    return changed
 
 
 def _rehost_series_url(url):
@@ -776,6 +813,7 @@ class IndexManager:
         """
         usable, unusable = _split_index_entries(data)
         rehosted = 0
+        readdressed = sum(_current_address(series) for series in usable)
         for series in usable:
             # An entry stored against a mirror that has since left
             # _SITE_URLS keeps its data and gets its host rewritten.
@@ -801,6 +839,12 @@ class IndexManager:
             keyed[key] = series
         self.series_index = keyed
         self.unusable_entries = [entry for entry, _ in unusable]
+        if readdressed:
+            print(
+                f"[INFO] Updated {readdressed} index entry(s) to the site's new addresses"
+                " (/anime/stream/<name> is now /anime/<name>, /filme is season 0)."
+            )
+            logger.warning("Rewrote %d index entry(s) to the post-relaunch addresses", readdressed)
         if rehosted:
             print(f"[INFO] Repointed {rehosted} index entry(s) to {SITE_URL} (stored host no longer configured).")
             logger.warning("Repointed %d index entry(s) to %s", rehosted, SITE_URL)
@@ -1896,6 +1940,13 @@ def _build_merged_data(old_data, new_dict, allowed):
                         merged_episodes.sort(key=lambda e: (e.get("number") is None, e.get("number") or 0))
                     season_entry = old_seasons[season_label]
                     season_entry["episodes"] = merged_episodes
+                    # The address the scrape just used. Seasons kept their
+                    # first address forever, so one stored before the
+                    # 2026-12-01 relaunch would never have moved off the old
+                    # /anime/stream/ form.
+                    new_season_url = new_season.get("url")
+                    if new_season_url and _is_valid_series_url(new_season_url):
+                        season_entry["url"] = new_season_url
                     # A season on the ignore list loses its leftover episode 0
                     # and is flagged, and a season that left the list loses
                     # the flag -- but only once the user approved those changes
@@ -2014,7 +2065,16 @@ def _build_merged_data(old_data, new_dict, allowed):
                 old_entry["title_eng"] = new_entry["title_eng"]
             old_alts = old_entry.get("alt_titles", [])
             new_alts = new_entry.get("alt_titles", [])
-            combined = list(dict.fromkeys(old_alts + new_alts))
+            # Case-blind: the catalogue lowercases every alternative title
+            # since the 2026-12-01 relaunch, and the index holds them as the
+            # old pages spelled them. "wan pisu" is not a new title next to
+            # "Wan Pisu", and adding it would double most entries' list.
+            known = {alt.casefold() for alt in old_alts if isinstance(alt, str)}
+            combined = list(old_alts)
+            for alt in new_alts:
+                if isinstance(alt, str) and alt.casefold() not in known:
+                    known.add(alt.casefold())
+                    combined.append(alt)
             old_entry["alt_titles"] = combined
             old_entry["last_updated"] = datetime.now().isoformat()
             old_entry.setdefault("subscribed", False)
@@ -2128,11 +2188,10 @@ def _extract_slug_from_field(value):
     """
     if not value or not isinstance(value, str):
         return None
-    idx = value.find("/anime/stream/")
-    if idx == -1:
+    m = re.search(r"/anime/(?:stream/)?([^/?#]+)", value)
+    if not m:
         return None
-    slug = value[idx + len("/anime/stream/") :].strip("/").split("/")[0]
-    return slug_key(slug)
+    return slug_key(m.group(1))
 
 
 def _extract_slug(entry):
@@ -2233,7 +2292,7 @@ def _series_match_key(title: str, url_or_slug: str = "") -> str:
     if url_or_slug:
         raw = url_or_slug.lower()
         raw = re.sub(r"https?://[^/]+", "", raw)
-        raw = re.sub(r"/anime/stream/", " ", raw)
+        raw = re.sub(r"/anime/(?:stream/)?", " ", raw)
         raw = re.sub(r"[^a-z0-9\-]", " ", raw)
         slug = " ".join(sorted({t for t in raw.split("-") if len(t) > 2}))
     parts = [p for p in (title_key, slug) if p]
@@ -2416,7 +2475,7 @@ def _match_keys(title: str, url_or_slug: str = "") -> set[str]:
     if url_or_slug:
         slug = url_or_slug.lower()
         slug = re.sub(r"https?://[^/]+", "", slug)
-        slug = re.sub(r"/anime/stream/", "", slug)
+        slug = re.sub(r"/anime/(?:stream/)?", "", slug)
         slug = re.sub(r"[^a-z0-9\-]", " ", slug)
         slug_tokens = " ".join(sorted({t for t in slug.split("-") if len(t) > 2 and t not in _TITLE_STOPWORDS}))
     if slug_tokens:

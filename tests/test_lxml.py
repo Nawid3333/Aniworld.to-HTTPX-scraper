@@ -122,11 +122,11 @@ class TestLoginAndErrorDetection(unittest.TestCase):
     lxml-level behaviour so a parser change cannot silently flip them."""
 
     def test_logged_in_marker_detected(self):
-        doc = make_doc("<div class='avatar'><a href='/user/profil/me'></a></div>")
+        doc = make_doc("<form method='POST' action='/logout'></form><a href='/user/me'></a>")
         self.assertTrue(_is_logged_in(doc))
 
     def test_logged_out_page_is_not_logged_in(self):
-        doc = make_doc("<div class='avatar'><a href='/login'></a></div>")
+        doc = make_doc("<form method='POST' action='/login'></form><a href='/login'></a>")
         self.assertFalse(_is_logged_in(doc))
 
     def test_error_page_detected_from_title(self):

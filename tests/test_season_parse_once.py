@@ -18,29 +18,30 @@ from unittest import mock
 import src.scraper as sc
 
 BASE = "https://aniworld.to"
-SERIES_URL = f"{BASE}/anime/stream/test-series"
+SERIES_URL = f"{BASE}/anime/test-series"
 SEASONS = ("1", "2")
 
-# The profile link is what proves a page was served to a logged-in session,
-# and its name is the account name learned from the series page.
-LOGGED_IN = '<div class="avatar"><a href="/user/profil/1">Me</a></div>'
-LINKS = "".join(f'<li><a href="/anime/stream/test-series/staffel-{n}">{n}</a></li>' for n in SEASONS)
+# The logout form is what proves a page was served to a logged-in session,
+# and the /user/<name> link carries the account name learned from the series
+# page.
+LOGGED_IN = '<form method="POST" action="/logout"></form><a href="/user/Me">Me</a>'
+PILLS = "".join(f'<a data-season-pill="{n}" href="/anime/test-series/staffel-{n}">{n}</a>' for n in SEASONS)
 SERIES_HTML = f"""
 <html><body>
 {LOGGED_IN}
 <h1 class="fw-bold">Test Series</h1>
-<div id="stream"><ul>{LINKS}</ul></div>
+<div id="season-nav">{PILLS}</div>
 </body></html>
 """
 
 
 def season_html(watched: bool, logged_in: bool = True) -> str:
-    row_class = ' class="seen"' if watched else ""
+    row_class = "episode-row seen" if watched else "episode-row"
     return (
         f"<html><body>{LOGGED_IN if logged_in else ''}"
-        f'<table class="seasonEpisodesList"><tbody><tr data-episode-id="1"{row_class}>'
-        '<meta itemprop="episodeNumber" content="1">'
-        '<td class="seasonEpisodeTitle"><a><strong>Pilot</strong></a></td>'
+        f'<table class="table episode-table"><tbody><tr class="{row_class}">'
+        '<th class="episode-number-cell">1</th>'
+        '<td class="episode-title-cell"><strong class="episode-title-ger">Pilot</strong></td>'
         "</tr></tbody></table></body></html>"
     )
 
@@ -69,7 +70,7 @@ class _Client:
 
 def _run(client, relogin=None):
     scraper = sc.AniWorldScraper()
-    info = {"url": SERIES_URL, "link": "/anime/stream/test-series", "title": "Test Series"}
+    info = {"url": SERIES_URL, "link": "/anime/test-series", "title": "Test Series"}
     counted = mock.Mock(wraps=sc.parse_season_page)
     with mock.patch.object(sc, "parse_season_page", counted):
         if relogin is not None:

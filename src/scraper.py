@@ -400,7 +400,7 @@ def _slug_tokens(url_or_slug: str) -> str:
         return ""
     slug = url_or_slug.lower()
     slug = re.sub(r"https?://[^/]+", "", slug)
-    slug = re.sub(r"/(?:anime/stream|serie)/", "", slug)
+    slug = re.sub(r"/(?:anime/(?:stream/)?|serie/)", "", slug)
     slug = re.sub(r"[^a-z0-9\-]", " ", slug)
     tokens = sorted({t for t in slug.split("-") if len(t) > 2})
     return " ".join(tokens)
@@ -476,6 +476,10 @@ def _find_vanished_renames(vanished_entries, new_entries, threshold: float = 0.7
 # primary was down chose a working mirror and then ignored it.
 LOGIN_PATH = "/login"
 SERIES_LIST_PATH = "/animes"
+# A page that only a logged-in session sees as such, used to confirm a login
+# and to tell an expired session from a missing control. The home page: it is
+# less than half the size of the 850 KB catalogue the old login checked on.
+SESSION_CHECK_PATH = "/"
 ACCOUNT_SUBSCRIBED_PATH = "/account/subscribed"
 ACCOUNT_WATCHLIST_PATH = "/account/watchlist"
 REQUEST_TIMEOUT = HTTP_REQUEST_TIMEOUT
@@ -520,6 +524,133 @@ def _series_list_url(site_url: str | None = None) -> str:
     return _host_url(SERIES_LIST_PATH, site_url)
 
 
+# A runaway guard for the paged account lists: 30 anime a page, so this is
+# far beyond any real account, and only a site that never stops handing out a
+# "next" link reaches it.
+_ACCOUNT_MAX_PAGES = 1000
+_CARD_LINK_TEXTS = {"öffnen", "open"}
+
+
+def _account_page_entries(doc) -> list[tuple[str, str]]:
+    """(slug, title) for every anime on one account-list page, in page order.
+
+    Each anime is a cover card whose title is in h6.show-title; the card's
+    "Öffnen" menu link points at the same anime and is not a title. When the
+    cards are not found, any series link on the page is taken instead, titled
+    by its text unless that is only the menu word, else by its slug.
+    """
+    entries: list[tuple[str, str]] = []
+    seen: set[str | None] = set()
+    for card in doc.xpath(_XP_COVER_CARDS):
+        for a in card.xpath(".//a[@href]"):
+            m = _ANIME_SLUG_RE.match(str(a.get("href", "") or ""))
+            if not m or slug_key(m.group(1)) in seen:
+                continue
+            slug = m.group(1)
+            seen.add(slug_key(slug))
+            title_el = _first(card, _XP_CARD_TITLE)
+            title = ""
+            if title_el is not None:
+                title = str(title_el.get("title") or "").strip() or _stripped_text(title_el)
+            entries.append((slug, title or slug))
+            break
+    if entries:
+        return entries
+    for a in doc.xpath(_XP_ANY_LINK):
+        m = _ANIME_SLUG_RE.match(str(a.get("href", "") or ""))
+        if not m or slug_key(m.group(1)) in seen:
+            continue
+        slug = m.group(1)
+        seen.add(slug_key(slug))
+        text = _stripped_text(a)
+        entries.append((slug, text if text and text.casefold() not in _CARD_LINK_TEXTS else slug))
+    return entries
+
+
+def _canonical_series_url(url: str) -> str:
+    """`url` with its series path in the current form, host and scheme kept.
+
+    An old /anime/stream/<slug> URL becomes /anime/<slug> on the same host; a
+    URL that names no series is returned as it is.
+    """
+    if not url:
+        return url
+    link = _series_link_from_url(url)
+    if link is None:
+        return url
+    parsed = urlparse(url)
+    if not parsed.netloc:
+        return link
+    return f"{parsed.scheme}://{parsed.netloc}{link}"
+
+
+def _with_current_urls(entries) -> list:
+    """`entries` (the ignored or failed list) with every url/link in the current form.
+
+    These lists are compared against this run's URLs as plain strings, and a
+    list written before the 2026-12-01 relaunch names /anime/stream/<slug>:
+    an ignored anime would no longer be skipped, and a failed one that now
+    succeeds would never leave the list. Entries are copied, never changed in
+    place; anything that is not a list of dicts passes through as it was.
+    """
+    if not isinstance(entries, list):
+        return entries
+    out = []
+    for entry in entries:
+        if isinstance(entry, dict):
+            entry = dict(entry)
+            if isinstance(entry.get("url"), str):
+                entry["url"] = _canonical_series_url(entry["url"])
+            if isinstance(entry.get("link"), str):
+                entry["link"] = _series_link_from_url(entry["link"]) or entry["link"]
+        out.append(entry)
+    return out
+
+
+def _current_links(links) -> set:
+    """A checkpoint's completed links, in the current URL form."""
+    return {(_series_link_from_url(link) or link) if isinstance(link, str) else link for link in links or []}
+
+
+def _login_form_token(doc) -> str:
+    """The CSRF token of the login form on a login page, or "" if there is none.
+
+    Taken from the form that has the password field, not from the first
+    token on the page: other forms (the search box, a logout form) can carry
+    tokens of their own.
+    """
+    if doc is None:
+        return ""
+    for form in doc.xpath(".//form[.//input[@type='password']]") or [doc]:
+        for value in form.xpath(".//input[@name='_token']/@value"):
+            if str(value).strip():
+                return str(value).strip()
+    return ""
+
+
+def _current_form(url: str) -> str:
+    """`url` with a pre-relaunch path rewritten to the current one; the rest is kept.
+
+    /anime/stream/<slug>/... becomes /anime/<slug>/... and the old movies
+    page /filme becomes /staffel-0. The site redirects the old forms, but
+    fetching them costs a redirect per page, and a mirror's redirect has been
+    seen to drop to plain http -- with the session cookie on it.
+    """
+    if not url or "/anime/stream/" not in url:
+        return url
+    url = url.replace("/anime/stream/", "/anime/", 1)
+    # Only a /filme below a series: a series whose slug is "filme" stays itself.
+    return re.sub(r"(/anime/[^/?#]+)/filme/?$", r"\1/staffel-0", url)
+
+
+def _ours_in_current_form(url: str) -> str:
+    """_current_form for a relative URL or one on a configured host; any other URL as it is."""
+    if not url:
+        return url
+    netloc = urlparse(url).netloc
+    return _current_form(url) if not netloc or netloc in VALID_SERIES_HOSTS else url
+
+
 def _on_host(url: str, site_url: str) -> str:
     """`url` moved onto `site_url`'s scheme and host, if it is one of this site's URLs.
 
@@ -541,17 +672,51 @@ def _on_host(url: str, site_url: str) -> str:
         return url
     parsed = urlparse(url)
     if not parsed.netloc:
+        url = _current_form(url)
         return f"{site_url}{url}" if url.startswith("/") else url
     if parsed.netloc not in VALID_SERIES_HOSTS:
         return url
+    parsed = urlparse(_current_form(url))
     target = urlparse(site_url)
     return parsed._replace(scheme=target.scheme, netloc=target.netloc).geturl()
 
 
-_ANIME_PATH_RE = re.compile(r"(/anime/stream/[^/]+)")
-_ANIME_SLUG_RE = re.compile(r"^/anime/stream/([^/?#]+)/?$")
-_STAFFEL_RE = re.compile(r"/staffel-(\d+)")
+# Series pages live at /anime/<slug> since the site's relaunch on 2026-12-01.
+# Before it they were /anime/stream/<slug>; the site redirects those, and they
+# still sit in older index files, batch files and checkpoints. So everything
+# that reads a URL accepts both forms (group 1 is the slug either way), and
+# everything this program builds or stores uses the new one.
+_ANIME_PATH_RE = re.compile(r"/anime/(?:stream/)?([^/?#]+)")
+_ANIME_SLUG_RE = re.compile(r"^/anime/(?:stream/)?([^/?#]+)/?$")
 _EPISODE_LABEL_RE = re.compile(r"\s*\[Episode\s+\d+\]\s*$", re.IGNORECASE)
+# The movies/OVAs season. The site lists it as season 0 (/staffel-0, the pill
+# reads "Filme"); before the relaunch it was its own /filme page. The index
+# has always stored it under this label, after the numbered seasons, so it
+# keeps both: the label and the place.
+FILME_LABEL = "Filme"
+FILME_SEASON_NUMBER = "0"
+
+
+def _series_link(slug: str) -> str:
+    """The site-relative path of a series page, in the current URL form."""
+    return f"/anime/{slug}"
+
+
+def _season_link(slug: str, label: str) -> str:
+    """The site-relative path of one season, stored label in, current URL form out."""
+    number = FILME_SEASON_NUMBER if label == FILME_LABEL else label
+    return f"/anime/{slug}/staffel-{number}"
+
+
+def _series_link_from_url(url: str) -> str | None:
+    """`url`'s series path in the current form, or None if it names no series.
+
+    Takes either URL form and any trailing season or episode path, so an old
+    /anime/stream/<slug>/staffel-2 comes out as /anime/<slug>.
+    """
+    m = _ANIME_PATH_RE.search(url or "")
+    return _series_link(m.group(1)) if m else None
+
 
 # Error page detection — matches titles like "404", "Error 404", "502 Bad Gateway"
 _ERROR_TITLE_RE = re.compile(
@@ -619,74 +784,68 @@ def _has_class_xpath(name: str) -> str:
     return f"contains(concat(' ', normalize-space(@class), ' '), ' {name} ')"
 
 
-_ROWS_PRIMARY = f".//table[{_has_class_xpath('seasonEpisodesList')}]//tbody//tr[@data-episode-id]"
-_ROWS_NO_TBODY = f".//table[{_has_class_xpath('seasonEpisodesList')}]//tr[@data-episode-id]"
-_ROWS_GENERIC = ".//tbody//tr[@data-episode-id]"
-_EPISODE_TABLE = f".//table[{_has_class_xpath('seasonEpisodesList')}]"
+# The episode table since the 2026-12-01 relaunch -- the same template s.to
+# moved to: table.episode-table, one tr.episode-row per episode.
+_EPISODE_TABLE = f".//table[{_has_class_xpath('episode-table')}]"
+_ROWS_PRIMARY = f"{_EPISODE_TABLE}//tbody//tr[{_has_class_xpath('episode-row')}]"
+_ROWS_NO_TBODY = f"{_EPISODE_TABLE}//tr[{_has_class_xpath('episode-row')}]"
+_ROWS_GENERIC = f".//tbody//tr[{_has_class_xpath('episode-row')}]"
 # A row in the episode table that carries an episode's own cells -- its number
-# or its title -- whether or not it still has the data-episode-id the row
+# or its title -- whether or not it still has the episode-row class the row
 # selectors above key on. Used only to tell an empty table from one whose rows
 # the selectors no longer recognise; see _parse_episodes_from_doc.
 _EPISODE_LIKE_ROWS = (
-    f"{_EPISODE_TABLE}//tr[.//meta[@itemprop='episodeNumber'] or .//td[{_has_class_xpath('seasonEpisodeTitle')}]]"
+    f"{_EPISODE_TABLE}//tr[.//th[{_has_class_xpath('episode-number-cell')}]"
+    f" or .//*[{_has_class_xpath('episode-title-ger')}] or .//*[{_has_class_xpath('episode-title-eng')}]]"
 )
-_XP_EPISODE_NUMBER = ".//meta[@itemprop='episodeNumber']/@content"
-_XP_TITLE_GER = f".//td[{_has_class_xpath('seasonEpisodeTitle')}]//a//strong"
-_XP_TITLE_ENG = f".//td[{_has_class_xpath('seasonEpisodeTitle')}]//a//span"
-_XP_FLAG_CELL = f".//td[{_has_class_xpath('editFunctions')}]"
+_XP_NUMBER_CELL = f".//th[{_has_class_xpath('episode-number-cell')}]"
+# The per-episode watched toggle names its own episode; a second source for
+# the number if the number cell ever goes. Only there for a logged-in page.
+_XP_EYE_EPISODE_NO = f".//*[{_has_class_xpath('episode-eye')}]/@data-episode-no"
+_XP_TITLE_GER = f".//*[{_has_class_xpath('episode-title-ger')}]"
+_XP_TITLE_ENG = f".//*[{_has_class_xpath('episode-title-eng')}]"
+_XP_LANGUAGE_CELL = f".//td[{_has_class_xpath('episode-language-cell')}]"
+_XP_LANG_CHIPS = f".//*[{_has_class_xpath('lang-chip')}]"
 # Same marker _is_logged_in checks for, as XPath so a season page can be
-# verified from the lxml tree that _parse_episodes already builds.
-_XP_LOGGED_IN = f".//*[{_has_class_xpath('avatar')}]//a[contains(@href, '/user/profil/')]"
+# verified from the lxml tree that _parse_episodes already builds. Only a
+# logged-in page has a logout form; `contains` so an absolute action URL on
+# some host still counts.
+_XP_LOGGED_IN = ".//form[contains(@action, '/logout')]"
 # Second, independent login signal: the site prints the account name in the
-# header of every page it serves to a logged-in session. Checked alongside
-# the avatar link because the two come from different parts of the template,
-# and because matching the *name* proves the session belongs to this account
-# rather than merely being some session.
-_XP_ACCOUNT_LINK = ".//a[contains(@href, '/user/profil/')]"
-_ACCOUNT_HREF_RE = re.compile(r"/user/profil/([^/?#\s]+)")
+# header of every page it serves to a logged-in session, as a /user/<name>
+# link. Checked alongside the logout form because the two come from different
+# parts of the template, and because matching the *name* proves the session
+# belongs to this account rather than merely being some session.
+_XP_ACCOUNT_LINK = ".//a[starts-with(@href, '/user/')]"
+_ACCOUNT_HREF_RE = re.compile(r"^/user/(?!profil/)([^/?#\s]+)")
 
 # ── Series-page selectors, as XPath ─────────────────────────────────────────
 #
-# These are literal translations of the CSS the series-page helpers used to
-# hand to BeautifulSoup. The move is worth its noise: one series page cost
-# 16.8ms to soup and interrogate, against 2.8ms through lxml -- 6.0x, and it
-# is paid once per series on the event loop, where it blocks every concurrent
-# fetch the pool has in flight. Over a 300-series run that is ~5.0s of stalled
-# loop cut to ~0.85s. Verified field-for-field against the BeautifulSoup
-# output on all 55 captured pages before the switch, and pinned by the golden
-# fixtures afterwards.
-#
-# `:first-of-type` becomes `not(preceding-sibling::ul)`: CSS means "first
-# sibling of its type", not "first in the document", and the two differ on
-# every page whose #stream holds more than one list.
-_XP_AVATAR_LINK = f".//div[{_has_class_xpath('avatar')}]//a[contains(@href, '/user/profil/')]"
-# _detect_subscription_status used `href^=` where _is_logged_in used `href*=`.
-# Kept as two separate expressions rather than unified: the pair only differs
-# on an absolute profile URL, and which of the two is right is a question
-# about the site, not about this refactor. Silently widening one of them here
-# would change what the scraper stores, which is exactly what this change
-# promised not to do.
-_XP_AVATAR_LINK_ROOTED = f".//div[{_has_class_xpath('avatar')}]//a[starts-with(@href, '/user/profil/')]"
-_XP_STREAM_STAFFEL = ".//*[@id='stream']//ul//li//a[contains(@href, '/staffel-')]"
-_XP_STREAM_FILME = ".//*[@id='stream']//ul//li//a[contains(@href, '/filme')]"
+# Run once per series on the event loop, where they block every concurrent
+# fetch the pool has in flight -- which is why these go straight to lxml
+# rather than through BeautifulSoup (6x faster on the old layout).
+_XP_SEASON_PILLS = ".//*[@id='season-nav']//a[@data-season-pill]"
+_XP_SEASON_PILL = ".//a[@data-season-pill]"
+_XP_STAFFEL_HREF = ".//a[contains(@href, '/staffel-')]"
 _XP_ALERT_DANGER = f".//div[{_has_class_xpath('messageAlert')}][{_has_class_xpath('danger')}]"
-_XP_NAV_STAFFEL = ".//*[@id='stream']//ul[not(preceding-sibling::ul)]//li//a[contains(@href, '/staffel-')]"
-_XP_NAV_FILME = ".//*[@id='stream']//ul[not(preceding-sibling::ul)]//li//a[contains(@href, '/filme')]"
-_XP_H1_NAME = ".//h1[@itemprop='name']"
-_XP_H1_NAME_SPAN = ".//h1[@itemprop='name']/span"
 _XP_H1_FW_BOLD = f".//h1[{_has_class_xpath('fw-bold')}]"
-_XP_ADD_SERIES = f".//div[{_has_class_xpath('add-series')}]"
-_XP_FAVOURITE_TRUE = f".//li[{_has_class_xpath('setFavourite')}][{_has_class_xpath('true')}]"
-_XP_WATCHLIST_TRUE = f".//li[{_has_class_xpath('setWatchlist')}][{_has_class_xpath('true')}]"
-_XP_FAVOURITE_ANY = f".//li[{_has_class_xpath('setFavourite')}]"
-_XP_WATCHLIST_ANY = f".//li[{_has_class_xpath('setWatchlist')}]"
+# The subscribe ("favorite") and watchlist ("watchlater") buttons. The desktop
+# container is preferred so a duplicated mobile set is not read twice.
+_XP_ACTION_BTN_DESKTOP = (
+    f".//*[{_has_class_xpath('d-none')}][{_has_class_xpath('d-md-flex')}]//*[{_has_class_xpath('js-action-btn')}]"
+)
+_XP_ACTION_BTN_ANY = f".//*[{_has_class_xpath('js-action-btn')}]"
 _XP_ANY_LINK = ".//a[@href]"
 _XP_ANY_HREF = ".//@href"
-_XP_CATALOGUE_LINKS = ".//*[@id='seriesContainer']//ul//li//a"
-# `>` is a child step, not a descendant one: `div.seriesListContainer > div a`
-# only reaches anchors under a div that is a *direct* child of the container.
-_XP_SERIES_LIST_LINKS = f".//div[{_has_class_xpath('seriesListContainer')}]/div//a"
-_XP_SEASON_NAV_LINKS = ".//*[@id='seasons']//li//a"
+# The catalogue: one li.series-item per anime, whose data-search attribute
+# carries the alternative titles.
+_XP_CATALOGUE_LINKS = f".//li[{_has_class_xpath('series-item')}]//a[@href]"
+_XP_SERIES_ITEM_ANCESTOR = f"ancestor::li[{_has_class_xpath('series-item')}][1]"
+# Account lists (subscriptions, watchlist): one cover card per anime, its
+# title in h6.show-title. The list is paged, 30 to a page.
+_XP_COVER_CARDS = f".//div[{_has_class_xpath('cover-card')}]"
+_XP_CARD_TITLE = f".//*[{_has_class_xpath('show-title')}]"
+_XP_PAGINATION_NEXT = f".//ul[{_has_class_xpath('pagination')}]//a[@rel='next']"
 _XP_ANY_SEASON_LINK = ".//a[contains(@href, 'staffel-') or contains(@href, 'season-')]"
 
 
@@ -709,7 +868,7 @@ def _spaced_text(el) -> str:
 
 def _is_logged_in(doc) -> bool:
     """Check if the page indicates a logged-in session."""
-    return _first(doc, _XP_AVATAR_LINK) is not None
+    return _first(doc, _XP_LOGGED_IN) is not None
 
 
 def _check_error_page(doc) -> str | None:
@@ -718,7 +877,7 @@ def _check_error_page(doc) -> str | None:
     Returns an error string like '404' if an error page is detected, None otherwise.
     """
     # If the page has series content (season nav), it's a real series page
-    if _first(doc, _XP_STREAM_STAFFEL) is not None or _first(doc, _XP_STREAM_FILME) is not None:
+    if _first(doc, _XP_SEASON_PILL) is not None or _first(doc, _XP_STAFFEL_HREF) is not None:
         return None
     # Site-specific soft-404 banner: "Die gewünschte Serie wurde nicht gefunden
     # oder ist im Moment deaktiviert."
@@ -782,13 +941,13 @@ def _parse_episodes(html: str) -> list[dict] | None:
     it has. Output is byte-identical: verified against the recorded output
     of the previous implementation over 535 real pages and 11,951 episodes.
 
-    Uses aniworld.to-specific selectors:
-      - Table: table.seasonEpisodesList tbody tr[data-episode-id]
-      - Number: meta[itemprop='episodeNumber'] content attr
-      - Title (DE): td.seasonEpisodeTitle a strong
-      - Title (EN): td.seasonEpisodeTitle a span (strip [Episode N] suffix)
+    Uses aniworld.to's selectors (the template since the 2026-12-01 relaunch):
+      - Table: table.episode-table tbody tr.episode-row
+      - Number: th.episode-number-cell
+      - Title (DE): .episode-title-ger
+      - Title (EN): .episode-title-eng (strip [Episode N] suffix)
       - Watched: 'seen' class on the row
-      - Languages: td.editFunctions img.flag
+      - Languages: td.episode-language-cell .lang-chip (flag + DUB/SUB)
     Falls back to generic selectors if primary ones fail.
 
     Returns:
@@ -864,21 +1023,106 @@ def _parse_season_doc(doc, account_name: str | None = None) -> tuple[bool, list[
     return logged_in, _parse_episodes_from_doc(doc)
 
 
+# A language chip is a flag plus a DUB or SUB label; the flag names the
+# language of the audio (DUB) or of the subtitles (SUB). Keyed by the flag
+# identifier in <use href="#icon-flag-...">.
+_CHIP_FLAG_LANGUAGE = {
+    "german": "german",
+    "deutsch": "german",
+    "english": "english",
+    "englisch": "english",
+    "japanese": "japanese",
+    "japanisch": "japanese",
+}
+_ICON_FLAG_RE = re.compile(r"icon-flag-([a-z0-9\-]+)", re.IGNORECASE)
+_CLASS_FLAG_RE = re.compile(r"flag-([a-z0-9\-]+)", re.IGNORECASE)
+_warned_language_chips: set[str] = set()
+
+
+def _chip_language_code(chip) -> str | None:
+    """The stored language code for one DUB/SUB chip, or None if unknown.
+
+    German DUB is german_dub, German SUB german_sub, English SUB english_sub:
+    the three codes the index has always held, from the old flag images
+    german.svg, japanese-german.svg and japanese-english.svg.
+    """
+    classes = chip.get("class") or ""
+    tokens = classes.split()
+    if "lang-chip--dub" in tokens:
+        kind = "dub"
+    elif "lang-chip--sub" in tokens:
+        kind = "sub"
+    else:
+        label = _stripped_text(chip).upper()
+        kind = "dub" if label.startswith("DUB") else "sub" if label.startswith("SUB") else ""
+    flag = ""
+    for use in chip.xpath(".//use"):
+        m = _ICON_FLAG_RE.search(use.get("href") or use.get("{http://www.w3.org/1999/xlink}href") or "")
+        if m:
+            flag = m.group(1).lower()
+            break
+    language = _CHIP_FLAG_LANGUAGE.get(flag)
+    if not language or not kind:
+        key = f"{flag or '?'}/{kind or '?'}"
+        if key not in _warned_language_chips:
+            # Once per kind per run: an unknown chip leaves that language out
+            # of every episode that has it, which is worth one line in the log
+            # rather than thousands.
+            _warned_language_chips.add(key)
+            logger.warning("Unknown language chip %s - left out of the episode languages", key)
+        return None
+    return f"{language}_{kind}"
+
+
+def _extract_languages_from_row(row) -> list[str]:
+    """Normalized language codes for one episode row, in page order."""
+    cells = row.xpath(_XP_LANGUAGE_CELL)
+    if not cells:
+        return []
+    cell = cells[0]
+    languages: list[str] = []
+    chips = cell.xpath(_XP_LANG_CHIPS)
+    if chips:
+        for chip in chips:
+            code = _chip_language_code(chip)
+            if code and code not in languages:
+                languages.append(code)
+        return languages
+    # No chips: bare flags, as on the old layout. A bare flag says nothing
+    # about dub or sub, so it goes through the old flag-name map.
+    for use in cell.xpath(".//use"):
+        m = _ICON_FLAG_RE.search(use.get("href") or use.get("{http://www.w3.org/1999/xlink}href") or "")
+        code = _LANGUAGE_FLAG_MAP.get(m.group(1).lower()) if m else None
+        if code and code not in languages:
+            languages.append(code)
+    for svg in cell.xpath(".//svg"):
+        for token in _CLASS_FLAG_RE.findall(svg.get("class") or ""):
+            code = _LANGUAGE_FLAG_MAP.get(token.lower())
+            if code and code not in languages:
+                languages.append(code)
+    for img in cell.xpath(".//img"):
+        src = str(img.get("src", ""))
+        flag_file = src.rsplit("/", 1)[-1]
+        stem = flag_file.rsplit(".", 1)[0]
+        code = _LANGUAGE_FLAG_MAP.get(flag_file.lower()) or _LANGUAGE_FLAG_MAP.get(stem.lower())
+        if code and code not in languages:
+            languages.append(code)
+    return languages
+
+
 def _parse_episodes_from_doc(doc) -> list[dict] | None:
     """Extract episode rows from an already-built season-page tree."""
     rows = doc.xpath(_ROWS_PRIMARY) or doc.xpath(_ROWS_NO_TBODY) or doc.xpath(_ROWS_GENERIC)
     if not rows:
         # Tell "the table is there, it's just empty" (a real, if rare,
         # season state) apart from "this page has no episode table at all"
-        # (a redesign, a truncated response, or a soft error page --
-        # aniworld.to serves a nav-less generic page for a season that
-        # doesn't exist, which lands here).
+        # (a redesign, a truncated response, or a soft error page).
         #
         # A table whose rows still look like episodes -- an episode number,
         # an episode title -- but that none of the selectors matched is the
         # third case, and it is not empty: the site changed the row markup
-        # (dropped data-episode-id, say). Reading that as [] stored every
-        # season of every series as 0 episodes; it is a parse failure.
+        # (dropped the episode-row class, say). Reading that as [] stored
+        # every season of every series as 0 episodes; it is a parse failure.
         if doc.xpath(_EPISODE_LIKE_ROWS):
             logger.warning("Episode rows found but none matched the row selectors - treating as a parse failure")
             return None
@@ -886,19 +1130,17 @@ def _parse_episodes_from_doc(doc) -> list[dict] | None:
 
     episodes = []
     for idx, row in enumerate(rows, start=1):
-        # Episode number from meta tag
-        found = row.xpath(_XP_EPISODE_NUMBER)
-        ep_num = found[0] if found else ""
+        num_cell = row.xpath(_XP_NUMBER_CELL)
+        ep_num = _stripped_text(num_cell[0]) if num_cell else ""
         if not ep_num:
-            # Filme/movie pages lack meta episodeNumber — fall back to
-            # data-episode-season-id
-            ep_num = row.get("data-episode-season-id", "")
+            found = row.xpath(_XP_EYE_EPISODE_NO)
+            ep_num = str(found[0]).strip() if found else ""
         if not ep_num:
             logger.warning("Could not determine episode number for row %d", idx)
             return None
 
         try:
-            ep_num_int = int(str(ep_num))
+            ep_num_int = int(ep_num)
         except ValueError:
             logger.warning("Non-numeric episode number '%s' in row %d", ep_num, idx)
             return None
@@ -915,52 +1157,7 @@ def _parse_episodes_from_doc(doc) -> list[dict] | None:
         # Watched status from row class
         watched = "seen" in (row.get("class") or "").split()
 
-        # Language flags (img.flag in td.editFunctions, plus SVG fallbacks)
-        languages: list[str] = []
-        seen: set[str] = set()
-
-        flag_cells = row.xpath(_XP_FLAG_CELL)
-        if flag_cells:
-            flag_cell = flag_cells[0]
-            # IMG src style
-            for img in flag_cell.iter("img"):
-                src = str(img.get("src", ""))
-                title_attr = str(img.get("title", ""))
-                alt_attr = str(img.get("alt", ""))
-                flag_file = src.rsplit("/", 1)[-1] if "/" in src else src
-
-                # Try full filename first, then stem
-                code = _LANGUAGE_FLAG_MAP.get(flag_file.lower())
-                if not code:
-                    stem = flag_file.rsplit(".", 1)[0] if "." in flag_file else flag_file
-                    code = _LANGUAGE_FLAG_MAP.get(stem.lower())
-                if not code:
-                    code = _LANGUAGE_FLAG_MAP.get(title_attr.lower())
-                if not code:
-                    code = _LANGUAGE_FLAG_MAP.get(alt_attr.lower())
-
-                if code and code not in seen:
-                    seen.add(code)
-                    languages.append(code)
-
-            # SVG <use href="#icon-flag-..." style
-            for use in flag_cell.iter("use"):
-                href = str(use.get("href") or use.get("xlink:href") or "")
-                m = re.search(r"icon-flag-([a-z0-9\-]+)", href, re.IGNORECASE)
-                if m:
-                    code = _LANGUAGE_FLAG_MAP.get(m.group(1).lower())
-                    if code and code not in seen:
-                        seen.add(code)
-                        languages.append(code)
-
-            # SVG class style
-            for svg in flag_cell.iter("svg"):
-                classes = svg.get("class") or ""
-                for token in re.findall(r"flag-([a-z0-9\-]+)", classes, re.IGNORECASE):
-                    code = _LANGUAGE_FLAG_MAP.get(token.lower())
-                    if code and code not in seen:
-                        seen.add(code)
-                        languages.append(code)
+        languages = _extract_languages_from_row(row)
 
         ep = {"number": ep_num_int, "watched": watched}
         if title_ger:
@@ -987,49 +1184,49 @@ def _parse_episodes_from_doc(doc) -> list[dict] | None:
 
 
 def _extract_season_links(doc, series_slug: str, base_url: str | None = None) -> list[tuple[str, str]]:
-    """Extract season numbers and URLs from the #stream season navigation.
+    """Extract (label, URL) for every season from the #season-nav pills.
 
-    Handles staffel-N seasons and Filme (movies/specials).
+    Numbered seasons come in page order, labelled by number. Season 0 is the
+    movies/OVAs season: labelled "Filme" and placed last, which is how the
+    index has always held it (the old layout linked it as /filme after the
+    numbered seasons; the new one lists it first, as /staffel-0).
     """
     if base_url is None:
         base_url = SITE_URL
-    seasons = []
-    seen = set()
+    numbered: list[tuple[str, str]] = []
+    filme: list[tuple[str, str]] = []
+    seen: set[str] = set()
 
-    # Primary: href pattern /anime/stream/{slug}/staffel-{num}
-    for a_tag in doc.xpath(_XP_NAV_STAFFEL):
-        href = str(a_tag.get("href", "") or "")
-        m = _STAFFEL_RE.search(href)
-        if m and m.group(1) not in seen:
-            season_num = m.group(1)
-            seen.add(season_num)
-            url = f"{base_url}/anime/stream/{series_slug}/staffel-{season_num}"
-            seasons.append((season_num, url))
+    def add(number: str) -> None:
+        if number in seen:
+            return
+        seen.add(number)
+        label = FILME_LABEL if number == FILME_SEASON_NUMBER else number
+        entry = (label, f"{base_url}{_season_link(series_slug, label)}")
+        (filme if label == FILME_LABEL else numbered).append(entry)
 
-    # Check for Filme (movies/OVAs/specials). Only ever appends once, so this
-    # asks whether such a link exists rather than walking every one of them.
-    if "Filme" not in seen and _first(doc, _XP_NAV_FILME) is not None:
-        seen.add("Filme")
-        url = f"{base_url}/anime/stream/{series_slug}/filme"
-        seasons.append(("Filme", url))
+    for link in doc.xpath(_XP_SEASON_PILLS):
+        number = str(link.get("data-season-pill") or "").strip()
+        if number.isdigit():
+            add(str(int(number)))
 
-    if seasons:
-        return seasons
+    if not seen:
+        # Fallback: this series' staffel links anywhere on the page, in
+        # either URL form.
+        staffel_pattern = re.compile(
+            rf"/anime/(?:stream/)?{re.escape(series_slug)}/staffel-(\d+)(?:[/?#]|$)", re.IGNORECASE
+        )
+        for a_tag in doc.xpath(_XP_ANY_LINK):
+            m = staffel_pattern.search(str(a_tag.get("href", "") or ""))
+            if m:
+                add(str(int(m.group(1))))
 
-    # Fallback: any staffel links on the page
-    staffel_pattern = re.compile(rf"/anime/stream/{re.escape(series_slug)}/staffel-(\d+)", re.IGNORECASE)
-    for a_tag in doc.xpath(_XP_ANY_LINK):
-        m = staffel_pattern.search(str(a_tag.get("href", "") or ""))
-        if m and m.group(1) not in seen:
-            seen.add(m.group(1))
-            url = f"{base_url}/anime/stream/{series_slug}/staffel-{m.group(1)}"
-            seasons.append((m.group(1), url))
-
-    return seasons
+    return numbered + filme
 
 
-# An episode link names its season: /anime/stream/<slug>/staffel-2/episode-5,
-# or /anime/stream/<slug>/filme/film-1 for the Filme season.
+# An episode link names its season: /anime/<slug>/staffel-2/episode-5, and
+# /anime/<slug>/staffel-0/episode-1 for the Filme season. The /filme/film-N
+# form is the old layout's.
 _EPISODE_HREF_RE = re.compile(r"(/staffel-\d+|/filme)/(?:episode|film)-\d+$")
 
 
@@ -1079,8 +1276,8 @@ def _extract_title(doc) -> str | None:
     Strips trailing 'Staffel N' / 'Season N' / 'Specials' suffixes and
     ensures inline tags like <small> do not glue themselves to the main text.
     """
-    # aniworld.to preferred headings
-    for xpath in (_XP_H1_NAME_SPAN, _XP_H1_FW_BOLD):
+    # aniworld.to preferred heading
+    for xpath in (_XP_H1_FW_BOLD,):
         text = _heading_text(_first(doc, xpath))
         if text:
             return text
@@ -1095,12 +1292,12 @@ def _extract_title(doc) -> str | None:
 
 def _count_seasons_from_html(doc) -> int:
     """Return number of distinct seasons found on an aniworld.to series page."""
-    season_links = doc.xpath(_XP_SEASON_NAV_LINKS)
-    if not season_links:
-        # Fallback: look for staffel-N or season-N links anywhere in the page.
-        season_links = doc.xpath(_XP_ANY_SEASON_LINK)
+    pills = {str(a.get("data-season-pill") or "").strip() for a in doc.xpath(_XP_SEASON_PILLS)} - {""}
+    if pills:
+        return len(pills)
+    # Fallback: look for staffel-N or season-N links anywhere in the page.
     labels = set()
-    for a in season_links:
+    for a in doc.xpath(_XP_ANY_SEASON_LINK):
         href = str(a.get("href", "") or "")
         m = re.search(r"(?:^|/)(?:staffel|season)-(\d+)", href, re.IGNORECASE)
         if m:
@@ -1113,75 +1310,89 @@ def _count_seasons_from_html(doc) -> int:
     return len(labels)
 
 
-def _extract_alt_titles(doc) -> list[str]:
-    """Extract alternative titles from the series detail page."""
-    alt_el = _first(doc, _XP_H1_NAME)
-    if alt_el is not None:
-        alt_raw = str(alt_el.get("data-alternativetitles", "") or "")
-        if alt_raw:
-            return [t.strip() for t in alt_raw.split(",") if t.strip()]
-    return []
+# What the site's search index leaves of an HTML entity once "&" and ";" are
+# stripped: "#039" for an apostrophe, "quot" for a quotation mark.
+_ENTITY_RESIDUE_RE = re.compile(r"&?#0*39;?|&?\b(?:quot|amp|apos)\b;?", re.IGNORECASE)
+
+
+def _search_key(text: str) -> str:
+    """A title with the site's search spellings folded away, for spotting variants.
+
+    data-search lists one title several times over: "a nobody's way up",
+    "a nobody and #039 s way up", "a nobody und #039 s way up", "a3!" and
+    "a3". They all share this key.
+    """
+    text = text.casefold().replace("&#039;", "'").replace("&quot;", '"').replace("&amp;", "&")
+    text = _ENTITY_RESIDUE_RE.sub(" ", text)
+    text = re.sub(r"\b(?:and|und)\b|&", " ", text)
+    return " ".join(re.sub(r"[^\w]+", " ", text).split())
+
+
+def _extract_alt_titles(data_search: str, main_title: str) -> list[str]:
+    """Alternative titles from a catalogue entry's data-search attribute.
+
+    The attribute is the site's search index for the entry: comma-separated
+    terms, lowercased. It starts with the main title followed by the first
+    alternative ("one outs 超智遊戲"), so the main title is cut off the front
+    first -- before splitting, as a title may hold a comma itself ("5,000
+    Years"). Later terms are whole titles, even one that starts with the main
+    title ("a3! season spring & summer"). The index also spells titles over
+    again without punctuation or entities; a term that is only such a variant
+    of the main title or of an earlier term is left out (_search_key).
+
+    Series pages no longer carry alternative titles at all (the old h1
+    data-alternativetitles went with the 2026-12-01 relaunch), so the
+    catalogue is the one source.
+    """
+    if not data_search:
+        return []
+    main_lower = (main_title or "").lower().strip()
+    rest = data_search.strip()
+    if main_lower and rest.lower().startswith(main_lower):
+        after = rest[len(main_lower) :]
+        if not after or after[0] in " ,":
+            rest = after.lstrip(" ")
+    seen = {_search_key(main_title or "")}
+    alt_titles: list[str] = []
+    for part in (p.strip() for p in rest.split(",")):
+        key = _search_key(part)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        alt_titles.append(part)
+    return alt_titles
 
 
 def _detect_subscription_status(doc) -> tuple[bool | None, bool | None]:
     """Detect subscription and watchlist status from a series page.
 
-    Uses aniworld.to's div.add-series container with data-series-favourite
-    and data-series-watchlist attributes (value "1" = active).
-    Cross-validates with CSS classes li.setFavourite.true / li.setWatchlist.true.
+    Reads the .js-action-btn buttons: data-type "favorite" is the
+    subscription, "watchlater" the watchlist. A pressed button carries
+    data-active="1" and the is-active class; an unpressed one data-active="0"
+    and no is-active.
 
-    Returns (subscribed, watchlist) — None if container not found, not logged
-    in, or the page carries neither signal for that flag.
+    Returns (subscribed, watchlist) — None if not logged in or the button is
+    not on the page. None is "unknown", which the merge leaves alone: a
+    redesign that drops the buttons must never read as "not subscribed" and
+    offer to clear the flag across the whole index.
     """
-    # Verify logged-in state (profile avatar)
-    if _first(doc, _XP_AVATAR_LINK_ROOTED) is None:
+    if _first(doc, _XP_LOGGED_IN) is None:
         return (None, None)
 
-    # Find subscription container
-    container = _first(doc, _XP_ADD_SERIES)
-    if container is None:
-        return (None, None)
-
+    buttons = doc.xpath(_XP_ACTION_BTN_DESKTOP) or doc.xpath(_XP_ACTION_BTN_ANY)
     subscribed = None
     watchlist = None
-
-    # Primary: data attributes (most reliable)
-    fav_val = container.get("data-series-favourite")
-    wl_val = container.get("data-series-watchlist")
-    if fav_val is not None:
-        subscribed = fav_val == "1"
-    if wl_val is not None:
-        watchlist = wl_val == "1"
-
-    # Cross-validate with CSS classes
-    css_subscribed = _first(doc, _XP_FAVOURITE_TRUE) is not None
-    css_watchlist = _first(doc, _XP_WATCHLIST_TRUE) is not None
-
-    if subscribed is not None and css_subscribed != subscribed:
-        logger.warning(
-            "Subscribe mismatch: data-attr=%s, CSS=%s — trusting data attribute",
-            subscribed,
-            css_subscribed,
-        )
-    if watchlist is not None and css_watchlist != watchlist:
-        logger.warning(
-            "Watchlist mismatch: data-attr=%s, CSS=%s — trusting data attribute",
-            watchlist,
-            css_watchlist,
-        )
-
-    # Fallback to CSS if data attributes missing -- but only where the CSS
-    # control is actually on the page. A missing li.setFavourite.true means
-    # "not subscribed" only if li.setFavourite itself is there; when a
-    # redesign has dropped both the data attribute and the control, the
-    # fallback used to read "not subscribed, not on the watchlist" for every
-    # series in the run, and the merge then offered to clear both flags
-    # across the whole index. Unknown is None, which the merge leaves alone.
-    if subscribed is None and _first(doc, _XP_FAVOURITE_ANY) is not None:
-        subscribed = css_subscribed
-    if watchlist is None and _first(doc, _XP_WATCHLIST_ANY) is not None:
-        watchlist = css_watchlist
-
+    for button in buttons:
+        data_type = button.get("data-type", "")
+        active_attr = button.get("data-active")
+        if active_attr in ("0", "1"):
+            is_active = active_attr == "1"
+        else:
+            is_active = "is-active" in (button.get("class") or "").split()
+        if data_type == "favorite" and subscribed is None:
+            subscribed = is_active
+        elif data_type == "watchlater" and watchlist is None:
+            watchlist = is_active
     return (subscribed, watchlist)
 
 
@@ -1260,7 +1471,7 @@ class AniWorldScraper:
         self._client_users = 0
         # Learned from the first page that proves it is logged in, then
         # required on every season page. Left None until then, so a run that
-        # never sees it falls back to the avatar-link signal alone rather
+        # never sees it falls back to the logout-form signal alone rather
         # than failing every series.
         self._account_name = None
         self._client_lock = asyncio.Lock()
@@ -1433,13 +1644,13 @@ class AniWorldScraper:
                     data = json.load(f)
                 saved_data = None
                 if isinstance(data, dict):
-                    self.completed_links = set(data.get("completed_links", []))
+                    self.completed_links = _current_links(data.get("completed_links", []))
                     self._checkpoint_mode = data.get("mode")
                     saved_data = data.get("series_data")
                     if saved_data:
                         self.series_data = saved_data
                 elif isinstance(data, list):
-                    self.completed_links = set(data)
+                    self.completed_links = _current_links(data)
                 self.series_data = _merge_checkpoint_results(
                     self.series_data, _read_journal(self.checkpoint_journal), self.completed_links
                 )
@@ -1515,7 +1726,7 @@ class AniWorldScraper:
                 try:
                     if os.path.exists(self.failed_file):
                         with open(self.failed_file, encoding="utf-8") as f:
-                            existing = json.load(f)
+                            existing = _with_current_urls(json.load(f))
                 except Exception:
                     pass
                 existing = [e for e in existing if isinstance(e, dict) and e.get("url") not in ignored_urls]
@@ -1547,7 +1758,7 @@ class AniWorldScraper:
             try:
                 if os.path.exists(self.failed_file):
                     with open(self.failed_file, encoding="utf-8") as f:
-                        existing = json.load(f)
+                        existing = _with_current_urls(json.load(f))
             except Exception:
                 pass
             kept = [
@@ -1569,7 +1780,7 @@ class AniWorldScraper:
                     with open(self.failed_file, encoding="utf-8") as f:
                         data = json.load(f)
                     if isinstance(data, list):
-                        return data
+                        return _with_current_urls(data)
             except Exception:
                 pass
             return []
@@ -1582,7 +1793,7 @@ class AniWorldScraper:
                 with open(self.ignore_file, encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, list):
-                    return data
+                    return _with_current_urls(data)
         except Exception:
             pass
         return []
@@ -1616,9 +1827,7 @@ class AniWorldScraper:
                     still_empty += 1
                     print(f"  ✓ {title}: still empty ({error_code} — ignored)")
                 else:
-                    has_seasons = (
-                        _first(doc, _XP_STREAM_STAFFEL) is not None or _first(doc, _XP_STREAM_FILME) is not None
-                    )
+                    has_seasons = _first(doc, _XP_SEASON_PILL) is not None or _first(doc, _XP_STAFFEL_HREF) is not None
                     if has_seasons:
                         now_available += 1
                         print(f"  ⚠ {title}: now available! Consider removing from .ignored_series.json")
@@ -1778,29 +1987,26 @@ class AniWorldScraper:
     # ── URL helpers ─────────────────────────────────────────────────────────
 
     def get_series_slug_from_url(self, url):
+        """The slug in a series URL, either URL form (/anime/<slug> or /anime/stream/<slug>)."""
         try:
             path = urlparse(url).path if url.startswith("http") else url
-            parts = path.split("/")
-            # /anime/stream/{slug}
-            if "stream" in parts:
-                idx = parts.index("stream")
-                if idx + 1 < len(parts) and parts[idx + 1]:
-                    return parts[idx + 1]
-            return "unknown"
+            m = _ANIME_PATH_RE.search(path)
+            return m.group(1) if m else "unknown"
         except Exception:
             return "unknown"
 
     def normalize_to_series_url(self, url):
+        """The canonical series URL for a URL, an old-form URL, or a bare slug."""
         if not url:
             return url
         url = url.split("?")[0].split("#")[0]
-        m = _ANIME_PATH_RE.search(url)
-        if m:
-            return f"{SITE_URL}{m.group(1)}"
+        link = _series_link_from_url(url)
+        if link:
+            return f"{SITE_URL}{link}"
         # Bare slug
         slug = url.strip().strip("/")
         if slug and not slug.startswith("http"):
-            return f"{SITE_URL}/anime/stream/{slug}"
+            return f"{SITE_URL}{_series_link(slug)}"
         return url
 
     # ── Pause detection ─────────────────────────────────────────────────────
@@ -1942,19 +2148,28 @@ class AniWorldScraper:
         every remaining series in the run fail with "client has been closed".
         Whoever created the client closes it.
         """
-        # GET the login page first to establish session cookies
+        # GET the login page first: it sets the session cookie and carries
+        # the form's CSRF token, which the POST has to send back. Without it
+        # the site answers 419 and the session stays logged out -- which is
+        # exactly what the old token-less login got after the 2026-12-01
+        # relaunch.
         login_url = _login_url(self.site_url)
+        try:
+            login_page = await client.get(login_url)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"Login page fetch failed: {exc}") from exc
+        if login_page.status_code >= 500:
+            raise RuntimeError(f"Login page returned status {login_page.status_code}")
 
-        # aniworld.to login: email + password + autoLogin (no CSRF token)
-        login_data = {
-            "email": EMAIL,
-            "password": PASSWORD,
-            "autoLogin": "on",
-        }
+        login_data = {"email": EMAIL, "password": PASSWORD}
+        token = _login_form_token(make_doc(login_page.text))
+        if token:
+            login_data["_token"] = token
+        else:
+            logger.warning("No CSRF token on the login page of %s - the login will likely be refused", self.site_url)
 
         try:
-            await client.get(login_url)
-            await client.post(
+            login_resp = await client.post(
                 login_url,
                 data=login_data,
                 headers={
@@ -1966,15 +2181,17 @@ class AniWorldScraper:
             )
         except httpx.HTTPError as exc:
             raise RuntimeError(f"Login request failed: {exc}") from exc
-        # POST returns empty body — verify on the catalogue page before
-        # returning the client, matching the other scrapers/watchmaker pattern.
+        if login_resp.status_code >= 500:
+            raise RuntimeError(f"Login submission returned status {login_resp.status_code}")
+        # Verify on a page of its own rather than trusting the login answer:
+        # a refused login redirects back to the login form with a 200.
         if not verify:
             return
         try:
             # Through _get: a single 5xx on this page used to fail the login
             # outright, and mid-run that is exactly when the site is having a
             # bad moment.
-            verify_resp = await self._get(client, _series_list_url(self.site_url))
+            verify_resp = await self._get(client, _host_url(SESSION_CHECK_PATH, self.site_url))
         except httpx.HTTPError as exc:
             raise RuntimeError(f"Login could not be checked: {exc}") from exc
         verify_doc = make_doc(verify_resp.text)
@@ -2026,7 +2243,8 @@ class AniWorldScraper:
             raise RuntimeError("Not logged in — cannot fetch anime catalogue")
         series, seen_slugs = [], set()
 
-        # Primary: #seriesContainer ul li a
+        # Primary: one li.series-item per anime, alternative titles in its
+        # data-search attribute.
         for a in doc.xpath(_XP_CATALOGUE_LINKS):
             href = str(a.get("href", "") or "")
             m = _ANIME_SLUG_RE.match(href)
@@ -2042,17 +2260,15 @@ class AniWorldScraper:
             title = _stripped_text(a)
             if not title:
                 continue
-
-            # Extract alternative titles from data attribute
-            alt_titles_raw = str(a.get("data-alternative-title", "") or "")
-            alt_titles = [t.strip() for t in alt_titles_raw.split(",") if t.strip()] if alt_titles_raw else []
+            item = _first(a, _XP_SERIES_ITEM_ANCESTOR)
+            data_search = str(item.get("data-search", "") or "") if item is not None else ""
 
             series.append(
                 {
                     "title": title,
-                    "link": f"/anime/stream/{slug}",
-                    "url": f"{SITE_URL}/anime/stream/{slug}",
-                    "alt_titles": alt_titles,
+                    "link": _series_link(slug),
+                    "url": f"{SITE_URL}{_series_link(slug)}",
+                    "alt_titles": _extract_alt_titles(data_search, title),
                 }
             )
 
@@ -2073,8 +2289,8 @@ class AniWorldScraper:
                 series.append(
                     {
                         "title": title,
-                        "link": f"/anime/stream/{slug}",
-                        "url": f"{SITE_URL}/anime/stream/{slug}",
+                        "link": _series_link(slug),
+                        "url": f"{SITE_URL}{_series_link(slug)}",
                     }
                 )
 
@@ -2087,7 +2303,9 @@ class AniWorldScraper:
             source: 'subscribed', 'watchlist', or 'both'
 
         Returns list of series dicts with title, link, url keys.
-        Note: aniworld.to account pages have no pagination.
+
+        Both lists are paged, 30 anime to a page, since the 2026-12-01
+        relaunch; every page is read, following the "next" link.
 
         Raises RuntimeError when a page cannot be read. This list is the
         evidence main.py uses to clear the subscribed/watchlist flag of every
@@ -2107,58 +2325,48 @@ class AniWorldScraper:
 
         for base_url, label in pages:
             count_before = len(series_list)
-            try:
-                # Through _get, so a dropped connection or a 5xx is retried
-                # (and the pool's back-off honoured) before the run gives up.
-                resp = await self._get(client, base_url)
-            except httpx.HTTPError as e:
-                raise RuntimeError(f"Could not fetch the {label} page, so the account list is incomplete: {e}") from e
+            list_slugs: set[str | None] = set()
+            page_num = 1
+            while True:
+                url = base_url if page_num == 1 else f"{base_url}?page={page_num}"
+                try:
+                    # Through _get, so a dropped connection or a 5xx is retried
+                    # (and the pool's back-off honoured) before the run gives up.
+                    resp = await self._get(client, url)
+                except httpx.HTTPError as e:
+                    raise RuntimeError(
+                        f"Could not fetch {label} page {page_num}, so the account list is incomplete: {e}"
+                    ) from e
 
-            doc = make_doc(resp.text)
-            if doc is None or not _is_logged_in(doc):
-                raise RuntimeError(f"Not logged in — cannot fetch {label} page")
+                doc = make_doc(resp.text)
+                if doc is None or not _is_logged_in(doc):
+                    raise RuntimeError(f"Not logged in — cannot fetch {label} page")
 
-            # aniworld.to: div.seriesListContainer > div a with h3 for title
-            for entry in doc.xpath(_XP_SERIES_LIST_LINKS):
-                href = str(entry.get("href", "") or "")
-                m = _ANIME_SLUG_RE.match(href)
-                if not m:
-                    continue
-                slug = m.group(1)
-                if slug_key(slug) in seen_slugs:
-                    continue
-                seen_slugs.add(slug_key(slug))
-
-                title_el = _first(entry, ".//h3")
-                title = _stripped_text(title_el) if title_el is not None else slug
-
-                series_list.append(
-                    {
-                        "title": title,
-                        "link": f"/anime/stream/{slug}",
-                        "url": f"{SITE_URL}/anime/stream/{slug}",
-                    }
-                )
-
-            # Fallback: generic link scan
-            if len(series_list) == count_before:
-                for link in doc.xpath(_XP_ANY_LINK):
-                    href = str(link.get("href", "") or "")
-                    m = _ANIME_SLUG_RE.match(href)
-                    if not m:
-                        continue
-                    slug = m.group(1)
+                page_entries = _account_page_entries(doc)
+                new_on_page = [(slug, title) for slug, title in page_entries if slug_key(slug) not in list_slugs]
+                if page_num > 1 and page_entries and not new_on_page:
+                    # The site handed back a page this list has already read:
+                    # the paging did not move. Reading on would loop, and
+                    # stopping quietly would pass a short list for a full one.
+                    raise RuntimeError(f"{label} page {page_num} repeats an earlier page, so the list is incomplete")
+                for slug, title in new_on_page:
+                    list_slugs.add(slug_key(slug))
                     if slug_key(slug) in seen_slugs:
                         continue
                     seen_slugs.add(slug_key(slug))
-                    title = _stripped_text(link) or slug
                     series_list.append(
                         {
                             "title": title,
-                            "link": f"/anime/stream/{slug}",
-                            "url": f"{SITE_URL}/anime/stream/{slug}",
+                            "link": _series_link(slug),
+                            "url": f"{SITE_URL}{_series_link(slug)}",
                         }
                     )
+
+                if _first(doc, _XP_PAGINATION_NEXT) is None:
+                    break
+                page_num += 1
+                if page_num > _ACCOUNT_MAX_PAGES:
+                    raise RuntimeError(f"{label} has more than {_ACCOUNT_MAX_PAGES} pages, so the list is incomplete")
 
             count_after = len(series_list)
             print(f"  ✓ {label}: {count_after - count_before} anime found")
@@ -2241,7 +2449,7 @@ class AniWorldScraper:
         t_start = time.perf_counter()
         # Fetched from the active host, stored under the canonical URL; see
         # _on_host. An explicit scrape_url is still taken as given.
-        url = info.get("scrape_url") or _on_host(info["url"], self.site_url)
+        url = _ours_in_current_form(info.get("scrape_url") or "") or _on_host(info["url"], self.site_url)
         slug = self.get_series_slug_from_url(info["url"])
 
         try:
@@ -2302,11 +2510,10 @@ class AniWorldScraper:
         # Detect subscription/watchlist status from the main series page
         subscribed, watchlist = _detect_subscription_status(doc)
 
-        # Extract alt titles
-        alt_titles_from_page = _extract_alt_titles(doc)
-        # Merge with alt_titles from index page if present
-        alt_titles_from_info = info.get("alt_titles", [])
-        alt_titles = list(dict.fromkeys(alt_titles_from_info + alt_titles_from_page))
+        # Alternative titles come from the catalogue entry this series was
+        # found under (its data-search attribute); the series page has none
+        # since the 2026-12-01 relaunch.
+        alt_titles = list(dict.fromkeys(info.get("alt_titles") or []))
 
         # Season pages come from the same host as the series page did.
         if url.startswith("http://") or url.startswith("https://"):
@@ -2373,7 +2580,7 @@ class AniWorldScraper:
                     {
                         "slug": slug,
                         "season": label,
-                        "url": f"{SITE_URL}/anime/stream/{slug}",
+                        "url": f"{SITE_URL}{_series_link(slug)}",
                         "title": title,
                     }
                 )
@@ -2397,8 +2604,11 @@ class AniWorldScraper:
 
         result = {
             "title": title,
-            "link": info["link"],
-            "url": info["url"],
+            # In the current URL form whatever form the caller passed: an
+            # entry read back from an older index, a batch file or the failed
+            # list may still name /anime/stream/<slug>.
+            "link": _series_link_from_url(info["link"]) or info["link"],
+            "url": _canonical_series_url(info["url"]),
             "total_seasons": len(seasons_data),
             "total_episodes": total_eps,
             "watched_episodes": total_watched,
@@ -2438,7 +2648,7 @@ class AniWorldScraper:
     def _remember_account_name(self, doc) -> None:
         """Learn the account name from a page already proven to be logged in.
 
-        The series page is checked for the avatar marker before this runs, so
+        The series page is checked for the logout marker before this runs, so
         whatever name it carries is this session's. Learning it at runtime
         keeps the account out of the config and the source, and means the
         check follows a rename on its own.
@@ -2568,7 +2778,7 @@ class AniWorldScraper:
         exactly as before.
         """
         try:
-            resp = await self._get(client, _series_list_url(self.site_url))
+            resp = await self._get(client, _host_url(SESSION_CHECK_PATH, self.site_url))
         except Exception:  # pylint: disable=broad-exception-caught
             return False
         doc = make_doc(resp.text)
@@ -3067,8 +3277,8 @@ class AniWorldScraper:
     def _series_list_from_urls(self, url_list):
         """Turn a batch of URLs into one entry per anime, in file order.
 
-        A batch file names anime, not pages: "/anime/stream/one-piece" and
-        "/anime/stream/one-piece/staffel-23" are two lines for one anime, and
+        A batch file names anime, not pages: "/anime/one-piece" and
+        "/anime/one-piece/staffel-23" are two lines for one anime, and
         normalize_to_series_url turns both into the same URL. Scraping it
         twice fetches it twice, prints it twice in the progress output, and
         merges it twice, so duplicates are collapsed here -- the first point
@@ -3097,8 +3307,7 @@ class AniWorldScraper:
     def _batch_entry(self, url):
         """(key, anime entry) for one batch line; see batch_series_key."""
         main_url = self.normalize_to_series_url(url)
-        m = _ANIME_PATH_RE.search(main_url)
-        link = m.group(1) if m else main_url
+        link = _series_link_from_url(main_url) or main_url
         slug = slug_key(self.get_series_slug_from_url(link))
         key = slug if slug and slug != "unknown" else (slug_key(main_url) or main_url)
         return key, {"title": main_url.split("/")[-1], "link": link, "url": main_url}
@@ -3147,8 +3356,7 @@ class AniWorldScraper:
             # between; run() then wrote a "single" one in its place.
             self.checkpointing = False
             main_url = self.normalize_to_series_url(single_url)
-            m = _ANIME_PATH_RE.search(main_url)
-            link = m.group(1) if m else main_url
+            link = _series_link_from_url(main_url) or main_url
             info = {"title": main_url.split("/")[-1], "link": link, "url": main_url}
             print(f"\u2192 Scraping single anime: {main_url}")
             self.attempted_urls.add(main_url)

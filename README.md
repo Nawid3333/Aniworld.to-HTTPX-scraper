@@ -16,7 +16,7 @@ Uses **httpx** (no browser needed) with a multi-session architecture for fast, p
 - **Subscription & watchlist tracking** — scrapes subscription/watchlist status and detects changes
 - **Language detection** — tracks available languages per episode (German dub, German sub, English sub)
 - **Bilingual episode titles** — stores both German and English titles per episode
-- **Alternative titles** — extracts alternative titles from series pages
+- **Alternative titles** — extracts alternative titles from the catalogue's search terms
 - **Series descriptions** — persists description text for each anime
 - **Ignored seasons** — manually defined list of placeholder seasons (e.g. episode 0 only) skipped via `.ignored_seasons.json`
 - **Ignored series** — skip specific anime via `.ignored_series.json`
@@ -240,10 +240,13 @@ Supports checkpoint resume the same way as a normal scrape.
 One URL per line. Lines starting with `#` are ignored:
 
 ```
-https://aniworld.to/anime/stream/one-piece
-https://aniworld.to/anime/stream/jujutsu-kaisen
-# https://aniworld.to/anime/stream/some-paused-anime
+https://aniworld.to/anime/one-piece
+https://aniworld.to/anime/jujutsu-kaisen-anime
+# https://aniworld.to/anime/some-paused-anime
 ```
+
+Addresses from before the site's relaunch on 2026-12-01 (`/anime/stream/<name>`)
+still work here, and anywhere else the program reads a saved address.
 
 ### Reports (Option 4)
 
@@ -312,7 +315,7 @@ The file `data/.ignored_series.json` lists anime to skip entirely during scrapin
 ```json
 [
   {
-    "url": "https://aniworld.to/anime/stream/empty-anime",
+    "url": "https://aniworld.to/anime/empty-anime",
     "title": "Empty Anime"
   }
 ]

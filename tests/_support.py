@@ -39,7 +39,7 @@ from config.config import SITE_URL
 # episodes. These three mirror that nesting so a test can build any depth of
 # it without knowing the layout by heart.
 
-SERIES_PATH = "/anime/stream/"
+SERIES_PATH = "/anime/"
 
 # Site capabilities the three sibling suites branch on. Stated here once so a
 # test that does not apply to a site skips with a reason, rather than failing

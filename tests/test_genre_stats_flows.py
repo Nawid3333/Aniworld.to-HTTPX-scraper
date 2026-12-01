@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src import genre_stats  # noqa: E402
 
-SLUG_PREFIX = "/anime/stream"
+SLUG_PREFIX = "/anime"
 
 
 def series_entry(total, watched, slug, title=None):
@@ -470,8 +470,8 @@ class RefreshThatNeverStartedTests(_FlowTest):
 
     # One genre on the page, under a label the stored data does not have yet.
     PAGE = (
-        '<html><body><h1 itemprop="name"><span>Done One</span></h1>'
-        '<div class="genres"><ul><li><a itemprop="genre" href="/genre/action">Action (renamed)</a></li></ul></div>'
+        '<html><body><h1 class="series-hero__title fw-bold">Done One</h1>'
+        '<span class="series-hero__meta-genres" data-genre-list><a href="/genre/action">Action (renamed)</a></span>'
         "</body></html>"
     )
 

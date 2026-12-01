@@ -159,11 +159,28 @@ class TestExtractTitle(unittest.TestCase):
         self.assertEqual(tree_repr(doc), before)
 
 
+# The season-page markup since the 2026-12-01 relaunch, trimmed to what the
+# parser reads: table.episode-table, one tr.episode-row per episode.
+TABLE = '<table class="table episode-table">{head}<tbody>{rows}</tbody></table>'
+HEAD = '<thead><tr><th scope="col">#</th><th scope="col">Titel</th></tr></thead>'
+
+
+def row(number="1", title="Pilot", row_class="episode-row", number_cell=True) -> str:
+    num = f'<th scope="row" class="episode-number-cell">{number}</th>' if number_cell else ""
+    return (
+        f'<tr class="{row_class}">{num}'
+        f'<td class="episode-title-cell"><strong class="episode-title-ger">{title}</strong></td></tr>'
+    )
+
+
+def table(*rows, head=HEAD) -> str:
+    return TABLE.format(head=head, rows="".join(rows))
+
+
 class TestParseEpisodesTakesHtml(unittest.TestCase):
     def test_missing_episode_table_returns_none(self):
         """No episode table at all = we don't understand this page = failure.
-        Verified live: aniworld.to serves a nav-less generic page for a
-        season that doesn't exist, which lands exactly here."""
+        A redesign, a truncated response and a soft error page all land here."""
         html = "<html><body></body></html>"
         self.assertIsNone(_parse_episodes(html))
 
@@ -171,31 +188,26 @@ class TestParseEpisodesTakesHtml(unittest.TestCase):
         """Table present with zero rows = a season listed before its episodes
         are uploaded. That is a real state (four such seasons exist in the
         sibling s.to index) and must NOT fail the whole series."""
-        html = '<html><body><table class="seasonEpisodesList"><tbody></tbody></table></body></html>'
+        html = f"<html><body>{table()}</body></html>"
         self.assertEqual(_parse_episodes(html), [])
 
     def test_normal_row_parses(self):
-        html = """
-        <table class="seasonEpisodesList"><tbody><tr data-episode-id="1">
-            <meta itemprop="episodeNumber" content="1">
-            <td class="seasonEpisodeTitle"><a><strong>Pilot</strong></a></td>
-        </tr></tbody></table>
-        """
-        episodes = _parse_episodes(html)
+        episodes = _parse_episodes(f"<html><body>{table(row())}</body></html>")
         assert episodes is not None
         self.assertEqual(len(episodes), 1)
         self.assertEqual(episodes[0]["number"], 1)
 
     def test_malformed_row_returns_none(self):
-        """A row with a data-episode-id but no way to determine its episode
-        number is a parse failure, not an empty season -- must return None
-        so the call site's `if episodes is None:` guard catches it."""
-        html = """
-        <table class="seasonEpisodesList"><tbody><tr data-episode-id="1">
-            <td class="seasonEpisodeTitle"><a><strong>Pilot</strong></a></td>
-        </tr></tbody></table>
-        """
-        self.assertIsNone(_parse_episodes(html))
+        """A row with no way to determine its episode number is a parse
+        failure, not an empty season -- must return None so the call site's
+        `if episodes is None:` guard catches it."""
+        self.assertIsNone(_parse_episodes(table(row(number_cell=False))))
+
+    def test_the_watched_toggle_names_the_episode_when_the_number_cell_is_gone(self):
+        """The eye button carries data-episode-no; a second source for the number."""
+        eye = '<td><button class="btn episode-eye" data-episode-no="7"></button></td>'
+        html = table(row(number_cell=False).replace("</tr>", f"{eye}</tr>"))
+        self.assertEqual(_parse_episodes(html), [{"number": 7, "watched": False, "title_ger": "Pilot"}])
 
     def test_a_bare_table_fragment_still_parses(self):
         """Markup whose outermost element IS the table must still parse.
@@ -207,64 +219,72 @@ class TestParseEpisodesTakesHtml(unittest.TestCase):
         fragment-shaped input, not by any existing test. Pins
         document_fromstring.
         """
-        html = (
-            '<table class="seasonEpisodesList"><tr data-episode-id="1">'
-            '<meta itemprop="episodeNumber" content="2">'
-            '<td class="seasonEpisodeTitle"><a><strong>P</strong></a></td></tr></table>'
-        )
+        html = f'<table class="episode-table">{row(number="2", title="P")}</table>'
         self.assertEqual(_parse_episodes(html), [{"number": 2, "watched": False, "title_ger": "P"}])
 
     def test_a_bare_empty_table_fragment_is_an_empty_season(self):
         """Same shape, no rows: still [] (a real season state), not None."""
-        self.assertEqual(_parse_episodes('<table class="seasonEpisodesList"><tbody></tbody></table>'), [])
+        self.assertEqual(_parse_episodes('<table class="episode-table"><tbody></tbody></table>'), [])
 
     def test_episode_rows_the_selectors_no_longer_match_are_a_failure(self):
-        """A redesign that drops data-episode-id must not read as an empty season.
+        """A redesign that drops the episode-row class must not read as an empty season.
 
         The rows are plainly episodes -- a number, a title -- but none of the
         row selectors matched them, and the table being present was enough to
         return []: every season of every series would have been stored as 0
         episodes.
         """
-        html = """
-        <table class="seasonEpisodesList"><thead><tr><th>#</th></tr></thead><tbody>
-          <tr class="seen"><meta itemprop="episodeNumber" content="1">
-            <td class="seasonEpisodeTitle"><a><strong>Pilot</strong></a></td></tr>
-        </tbody></table>
-        """
-        self.assertIsNone(_parse_episodes(html))
+        self.assertIsNone(_parse_episodes(table(row(row_class="seen"))))
 
     def test_a_header_row_alone_is_still_an_empty_season(self):
         """Every real season table has a <thead> row; that is not an episode."""
-        html = '<table class="seasonEpisodesList"><thead><tr><th>#</th></tr></thead><tbody></tbody></table>'
-        self.assertEqual(_parse_episodes(html), [])
+        self.assertEqual(_parse_episodes(table()), [])
+
+    def test_the_english_title_loses_its_episode_suffix(self):
+        """The site appends "[Episode 001]" to English titles; the index never held it."""
+        eng = '<span class="episode-title-eng">I&#039;m Luffy! [Episode 001]</span>'
+        html = table(row().replace("</strong>", f"</strong>{eng}"))
+        self.assertEqual(_parse_episodes(html)[0]["title_eng"], "I'm Luffy!")  # type: ignore[index]
+
+    def test_a_seen_row_is_watched(self):
+        self.assertTrue(_parse_episodes(table(row(row_class="episode-row seen")))[0]["watched"])  # type: ignore[index]
 
 
 class TestSubscriptionStatusNeedsASignal(unittest.TestCase):
     """Absent markup is "unknown", never "not subscribed"."""
 
-    AVATAR = '<div class="avatar"><a href="/user/profil/Me">me</a></div>'
+    LOGGED_IN = '<form method="POST" action="/logout"></form>'
 
-    def _status(self, body):
-        doc = make_doc(f"<html><body>{self.AVATAR}{body}</body></html>")
+    def _status(self, body, logged_in=True):
+        doc = make_doc(f"<html><body>{self.LOGGED_IN if logged_in else ''}{body}</body></html>")
         return scraper._detect_subscription_status(doc)
 
-    def test_no_attribute_and_no_control_reads_as_unknown(self):
-        """A redesign that dropped both used to read every series as unsubscribed
-        and off the watchlist, and the merge offered to clear both flags across
-        the whole index."""
-        self.assertEqual(self._status('<div class="add-series"></div>'), (None, None))
+    @staticmethod
+    def _button(data_type, active=None, css_active=False):
+        attr = f' data-active="{active}"' if active is not None else ""
+        css = " is-active" if css_active else ""
+        return f'<button class="series-tile js-action-btn{css}" data-type="{data_type}"{attr}></button>'
 
-    def test_the_css_controls_still_answer_when_the_attributes_are_gone(self):
-        body = (
-            '<div class="add-series"></div><ul>'
-            '<li class="setFavourite true">fav</li><li class="setWatchlist">wl</li></ul>'
-        )
+    def test_no_buttons_read_as_unknown(self):
+        """A redesign that dropped the buttons used to read every series as
+        unsubscribed and off the watchlist, and the merge offered to clear
+        both flags across the whole index."""
+        self.assertEqual(self._status("<div></div>"), (None, None))
+
+    def test_a_logged_out_page_reads_as_unknown(self):
+        body = self._button("favorite", "1") + self._button("watchlater", "1")
+        self.assertEqual(self._status(body, logged_in=False), (None, None))
+
+    def test_the_css_class_answers_when_the_attribute_is_gone(self):
+        body = self._button("favorite", css_active=True) + self._button("watchlater")
         self.assertEqual(self._status(body), (True, False))
 
-    def test_the_data_attributes_still_win(self):
-        body = '<div class="add-series" data-series-favourite="0" data-series-watchlist="1"></div>'
+    def test_the_data_attribute_wins(self):
+        body = self._button("favorite", "0", css_active=True) + self._button("watchlater", "1")
         self.assertEqual(self._status(body), (False, True))
+
+    def test_a_missing_button_leaves_only_its_own_flag_unknown(self):
+        self.assertEqual(self._status(self._button("favorite", "1")), (True, None))
 
 
 # ==================== unparseable season handling ====================
@@ -297,25 +317,25 @@ class TestScrapeOneSeriesUnparseableSeason(unittest.TestCase):
     """A season whose episode table fails to parse must error out, not be
     stored as a 0-episode season."""
 
-    SERIES_URL = "https://aniworld.to/anime/stream/test-series"
-    SEASON_URL = "https://aniworld.to/anime/stream/test-series/staffel-1"
+    SERIES_URL = "https://aniworld.to/anime/test-series"
+    SEASON_URL = "https://aniworld.to/anime/test-series/staffel-1"
 
-    SERIES_HTML = """
+    # Every real page carries the site chrome: the logout form proves the page
+    # was served to a logged-in session, and the /user/<name> link names the
+    # account. The season bodies below are trimmed to the episode table, so
+    # the chrome is added back here -- without it these would be testing the
+    # logged-out path instead of the parse path. The name has to match the
+    # series page's: that is the account name the scraper learns from the
+    # series page and then enforces on every season page.
+    CHROME = '<form method="POST" action="/logout"></form><a href="/user/Me">Me</a>'
+
+    SERIES_HTML = f"""
     <html><body>
-    <div class="avatar"><a href="/user/profil/1">Me</a></div>
+    {CHROME}
     <h1 class="fw-bold">Test Series</h1>
-    <div id="stream"><ul><li><a href="/anime/stream/test-series/staffel-1">1</a></li></ul></div>
+    <nav id="season-nav"><a data-season-pill="1" href="/anime/test-series/staffel-1">1</a></nav>
     </body></html>
     """
-
-    # Every real season page carries the site chrome, and the avatar/profile
-    # link in it is what proves the page was served to a logged-in session
-    # (verified against all 36 recorded season fixtures). The bodies below are
-    # trimmed to the episode table, so the chrome is added back here -- without
-    # it these would be testing the logged-out path instead of the parse path.
-    # The profile name has to match SERIES_HTML's: that is the account name
-    # the scraper learns from the series page and then enforces below.
-    CHROME = '<div class="avatar"><a href="/user/profil/1">Me</a></div>'
 
     def _run(self, season_html: str, chrome: str | None = None) -> dict:
         # Resolved from the instance, not bound as a default: a default is
@@ -329,7 +349,7 @@ class TestScrapeOneSeriesUnparseableSeason(unittest.TestCase):
                 self.SEASON_URL: chrome + season_html,
             }
         )
-        info = {"url": self.SERIES_URL, "link": "/anime/stream/test-series", "title": "Test Series"}
+        info = {"url": self.SERIES_URL, "link": "/anime/test-series", "title": "Test Series"}
         return asyncio.run(scraper._scrape_one_series(client, info))  # type: ignore[arg-type]
 
     def test_missing_episode_table_is_an_error_result(self):
@@ -341,8 +361,7 @@ class TestScrapeOneSeriesUnparseableSeason(unittest.TestCase):
     def test_genuinely_empty_season_is_stored_not_errored(self):
         """Regression guard: an empty-but-present episode table is a real
         season state and must be stored as 0, not fail the whole series."""
-        season_html = '<html><body><table class="seasonEpisodesList"><tbody></tbody></table></body></html>'
-        result = self._run(season_html)
+        result = self._run(f"<html><body>{table()}</body></html>")
         self.assertFalse(result.get("_error"), f"empty season must not error: {result}")
         self.assertEqual(result["total_episodes"], 0)
         self.assertEqual(len(result["seasons"]), 1)
@@ -350,22 +369,11 @@ class TestScrapeOneSeriesUnparseableSeason(unittest.TestCase):
     def test_malformed_row_is_still_an_error_result(self):
         """Pre-existing behaviour (episodes is None) must keep working
         alongside the new not-episodes case."""
-        season_html = """
-        <table class="seasonEpisodesList"><tbody><tr data-episode-id="1">
-            <td class="seasonEpisodeTitle"><a><strong>Pilot</strong></a></td>
-        </tr></tbody></table>
-        """
-        result = self._run(season_html)
+        result = self._run(table(row(number_cell=False)))
         self.assertTrue(result.get("_error"))
 
     def test_normal_season_is_not_an_error(self):
-        season_html = """
-        <table class="seasonEpisodesList"><tbody><tr data-episode-id="1">
-            <meta itemprop="episodeNumber" content="1">
-            <td class="seasonEpisodeTitle"><a><strong>Pilot</strong></a></td>
-        </tr></tbody></table>
-        """
-        result = self._run(season_html)
+        result = self._run(table(row()))
         self.assertFalse(result.get("_error"))
         self.assertEqual(result["total_episodes"], 1)
 
@@ -380,12 +388,7 @@ class TestSeasonPageLoggedOut(TestScrapeOneSeriesUnparseableSeason):
     genuinely has not watched.
     """
 
-    SEASON_HTML = """
-    <table class="seasonEpisodesList"><tbody><tr data-episode-id="1">
-        <meta itemprop="episodeNumber" content="1">
-        <td class="seasonEpisodeTitle"><a><strong>Pilot</strong></a></td>
-    </tr></tbody></table>
-    """
+    SEASON_HTML = table(row())
 
     def test_logged_out_season_errors_instead_of_storing_unwatched(self):
         result = self._run(self.SEASON_HTML, chrome="")
@@ -395,7 +398,7 @@ class TestSeasonPageLoggedOut(TestScrapeOneSeriesUnparseableSeason):
     def test_wrong_account_season_errors(self):
         """The marker alone is not enough: a page belonging to another
         account must not be trusted for this account's watch data."""
-        other = '<div class="avatar"><a href="/user/profil/someoneelse">X</a></div>'
+        other = '<form method="POST" action="/logout"></form><a href="/user/someoneelse">X</a>'
         result = self._run(self.SEASON_HTML, chrome=other)
         self.assertTrue(result.get("_error"), f"expected an error result, got: {result}")
         self.assertIn("not logged in", result.get("_error_reason", ""))
@@ -411,23 +414,12 @@ class TestDuplicateEpisodeNumbers(unittest.TestCase):
     """A duplicated episode number means the row selector over-matched.
 
     The watched flags on such a page describe rows the parser misread, so the
-    season is a scrape failure rather than data. None of the 36 recorded
-    season fixtures contains a duplicate, so this cannot fire on real markup.
+    season is a scrape failure rather than data. None of the recorded season
+    fixtures contains a duplicate, so this cannot fire on real markup.
     """
 
     def _table(self, first: int, second: int) -> str:
-        return f"""
-        <table class="seasonEpisodesList"><tbody>
-          <tr data-episode-id="1">
-            <meta itemprop="episodeNumber" content="{first}">
-            <td class="seasonEpisodeTitle"><a><strong>A</strong></a></td>
-          </tr>
-          <tr data-episode-id="2">
-            <meta itemprop="episodeNumber" content="{second}">
-            <td class="seasonEpisodeTitle"><a><strong>B</strong></a></td>
-          </tr>
-        </tbody></table>
-        """
+        return table(row(number=str(first), title="A"), row(number=str(second), title="B"))
 
     def test_duplicate_numbers_are_a_parse_failure(self):
         self.assertIsNone(_parse_episodes(self._table(1, 1)))
@@ -654,15 +646,13 @@ class TestRemovalRequiresApproval(unittest.TestCase):
 class TestCatalogueLinkExtraction(unittest.TestCase):
     CATALOGUE = """
     <html><body>
-      <div class='avatar'><a href='/user/profil/tester'>me</a></div>
-      <div id='seriesContainer'>
-        <ul>
-          <li><a href='/anime/stream/one-piece' data-alternative-title='OP, Wan Pisu'>One Piece</a></li>
-          <li><a href='/anime/stream/bleach'>Bleach</a></li>
-          <li><a href='/anime/stream/one-piece'>One Piece (dup)</a></li>
-          <li><a href='/not-an-anime/x'>Nope</a></li>
-        </ul>
-      </div>
+      <form method="POST" action="/logout"></form><a href="/user/tester">me</a>
+      <ul class="series-list">
+        <li class="series-item" data-search="one piece op, wan pisu"><a href="/anime/one-piece">One Piece</a></li>
+        <li class="series-item" data-search="bleach"><a href="/anime/bleach">Bleach</a></li>
+        <li class="series-item"><a href="/anime/one-piece">One Piece (dup)</a></li>
+        <li class="series-item"><a href="/not-an-anime/x">Nope</a></li>
+      </ul>
     </body></html>
     """
 
@@ -671,35 +661,33 @@ class TestCatalogueLinkExtraction(unittest.TestCase):
         assert doc is not None
         return doc
 
-    def test_the_container_links_are_read_with_titles_and_alt_titles(self):
+    def test_the_series_item_links_are_read_with_titles_and_alt_titles(self):
         doc = self._catalogue(self.CATALOGUE)
         found = doc.xpath(scraper._XP_CATALOGUE_LINKS)
         self.assertEqual(len(found), 4)
         self.assertEqual(_stripped_text(found[0]), "One Piece")
-        self.assertEqual(found[0].get("data-alternative-title"), "OP, Wan Pisu")
+        item = _first(found[0], scraper._XP_SERIES_ITEM_ANCESTOR)
+        assert item is not None
+        self.assertEqual(scraper._extract_alt_titles(item.get("data-search"), "One Piece"), ["op", "wan pisu"])
 
-    def test_the_avatar_marker_reads_as_logged_in(self):
+    def test_the_logout_form_reads_as_logged_in(self):
         self.assertTrue(_is_logged_in(self._catalogue(self.CATALOGUE)))
 
-    def test_a_catalogue_without_the_container_yields_nothing(self):
+    def test_a_catalogue_without_the_series_items_yields_nothing(self):
         """The fallback link scan exists precisely for this shape."""
-        doc = self._catalogue("<html><body><ul><li><a href='/anime/stream/x'>X</a></li></ul></body></html>")
+        doc = self._catalogue("<html><body><ul><li><a href='/anime/x'>X</a></li></ul></body></html>")
         self.assertEqual(doc.xpath(scraper._XP_CATALOGUE_LINKS), [])
         self.assertEqual(len(doc.xpath(scraper._XP_ANY_LINK)), 1)
 
-    def test_the_account_list_selector_requires_a_direct_child_div(self):
-        """`div.seriesListContainer > div a` is a child step, not a descendant
-        one -- an anchor nested one level deeper must not be picked up."""
+    def test_the_account_list_title_comes_from_the_card(self):
+        """Each card's "Öffnen" menu link names the anime too; it is not a title."""
         html = """
-        <div class='seriesListContainer'>
-          <div><a href='/anime/stream/kept'><h3>Kept</h3></a></div>
-          <section><div><a href='/anime/stream/too-deep'><h3>Too deep</h3></a></div></section>
-        </div>
+        <div class="dropdown"><a class="dropdown-item" href="/anime/x">Öffnen</a></div>
+        <div class="card cover-card"><a href="/anime/x" class="show-cover"></a>
+          <div class="card-body"><h6 class="show-title" title="Show">  Show  </h6></div></div>
         """
-        found = self._catalogue(html).xpath(scraper._XP_SERIES_LIST_LINKS)
-        self.assertEqual([a.get("href") for a in found], ["/anime/stream/kept"])
+        self.assertEqual(scraper._account_page_entries(self._catalogue(html)), [("x", "Show")])
 
-    def test_the_account_list_title_comes_from_the_nested_h3(self):
-        html = "<div class='seriesListContainer'><div><a href='/anime/stream/x'><h3>  Show  </h3></a></div></div>"
-        anchor = self._catalogue(html).xpath(scraper._XP_SERIES_LIST_LINKS)[0]
-        self.assertEqual(_stripped_text(_first(anchor, ".//h3")), "Show")
+    def test_without_cards_the_menu_word_is_not_taken_for_a_title(self):
+        html = '<a class="dropdown-item" href="/anime/x">Öffnen</a><a href="/anime/y">Real Title</a>'
+        self.assertEqual(scraper._account_page_entries(self._catalogue(html)), [("x", "x"), ("y", "Real Title")])
