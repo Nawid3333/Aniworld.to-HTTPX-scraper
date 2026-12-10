@@ -16,7 +16,7 @@ import threading
 import time
 from collections import deque
 from typing import Any, Protocol
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 import lxml.etree
@@ -524,11 +524,52 @@ def _series_list_url(site_url: str | None = None) -> str:
     return _host_url(SERIES_LIST_PATH, site_url)
 
 
-# A runaway guard for the paged account lists: 30 anime a page, so this is
-# far beyond any real account, and only a site that never stops handing out a
-# "next" link reaches it.
-_ACCOUNT_MAX_PAGES = 1000
+# The paged account lists have no page limit. Reading past the last page the
+# pager showed on page 1 is reported, and again every this many pages, so a
+# site handing out pages without end is noticed and can be stopped.
+_PAST_LAST_PAGE_REPORT_EVERY = 10
 _CARD_LINK_TEXTS = {"öffnen", "open"}
+
+
+def _warn_past_last_page(label: str, page_num: int, shown_pages: int) -> None:
+    """Say so when an account list is read past the last page its pager showed.
+
+    There is no page limit: page 1's pager shows how many pages the list has
+    (shown_pages), and reading on is never cut off. A page beyond that is
+    reported -- again every _PAST_LAST_PAGE_REPORT_EVERY pages -- as the site
+    may be handing out pages without end. Ctrl+C keeps its usual meaning, a
+    pause request that takes effect once the list is read.
+    """
+    if not shown_pages or page_num <= shown_pages:
+        return
+    if (page_num - shown_pages - 1) % _PAST_LAST_PAGE_REPORT_EVERY == 0:
+        print(
+            term.warn(
+                f"  ⚠ {label}: now on page {page_num}, but the site's pager showed {shown_pages} pages."
+                " The site may be handing out pages without end. If this keeps going, close the"
+                " program: nothing is changed before the list has been read."
+            )
+        )
+
+
+def _highest_linked_page(doc, page_url: str) -> int:
+    """The highest ?page=N this page links to within its own list; 0 if none.
+
+    Read from the plain links rather than the pager's markup, so it still
+    sees a later page when the pager is one _XP_PAGINATION_NEXT no longer
+    recognises. That is how a pager redesign tells itself apart from a real
+    last page.
+    """
+    list_path = urlparse(page_url).path
+    highest = 0
+    for href in doc.xpath(_XP_PAGE_LINK_HREFS):
+        target = urlparse(urljoin(page_url, str(href)))
+        if target.path != list_path:
+            continue
+        for value in parse_qs(target.query).get("page", []):
+            if value.isdigit():
+                highest = max(highest, int(value))
+    return highest
 
 
 def _account_page_entries(doc) -> list[tuple[str, str]]:
@@ -842,10 +883,18 @@ _XP_ANY_HREF = ".//@href"
 _XP_CATALOGUE_LINKS = f".//li[{_has_class_xpath('series-item')}]//a[@href]"
 _XP_SERIES_ITEM_ANCESTOR = f"ancestor::li[{_has_class_xpath('series-item')}][1]"
 # Account lists (subscriptions, watchlist): one cover card per anime, its
-# title in h6.show-title. The list is paged, 30 to a page.
+# title in h6.show-title. The list is paged, 25 to a page.
 _XP_COVER_CARDS = f".//div[{_has_class_xpath('cover-card')}]"
 _XP_CARD_TITLE = f".//*[{_has_class_xpath('show-title')}]"
-_XP_PAGINATION_NEXT = f".//ul[{_has_class_xpath('pagination')}]//a[@rel='next']"
+# The pager's "next" link, in either of the site's two pagers: nav.pager with
+# a.pager-btn (aniworld since December 2026, 25 a page) or the ul.pagination
+# it replaced (the 2026-12-01 relaunch, 30 a page; still s.to's). Missing the
+# new one read page 1 alone -- 25 of ~690 subscriptions -- and main.py then
+# offered to clear the flag on all the rest.
+_XP_PAGINATION_NEXT = (
+    f".//nav[{_has_class_xpath('pager')}]//a[@rel='next'] | .//ul[{_has_class_xpath('pagination')}]//a[@rel='next']"
+)
+_XP_PAGE_LINK_HREFS = ".//a[contains(@href, 'page=')]/@href"
 _XP_ANY_SEASON_LINK = ".//a[contains(@href, 'staffel-') or contains(@href, 'season-')]"
 
 
@@ -2304,8 +2353,10 @@ class AniWorldScraper:
 
         Returns list of series dicts with title, link, url keys.
 
-        Both lists are paged, 30 anime to a page, since the 2026-12-01
-        relaunch; every page is read, following the "next" link.
+        Both lists are paged, 25 anime to a page; every page is read,
+        following the "next" link. A page that links to a later one without
+        a "next" link this code recognises raises: the pager changed, and
+        stopping there would pass page 1 off as the whole list.
 
         Raises RuntimeError when a page cannot be read. This list is the
         evidence main.py uses to clear the subscribed/watchlist flag of every
@@ -2326,6 +2377,7 @@ class AniWorldScraper:
         for base_url, label in pages:
             count_before = len(series_list)
             list_slugs: set[str | None] = set()
+            shown_pages = 0
             page_num = 1
             while True:
                 url = base_url if page_num == 1 else f"{base_url}?page={page_num}"
@@ -2341,6 +2393,9 @@ class AniWorldScraper:
                 doc = make_doc(resp.text)
                 if doc is None or not _is_logged_in(doc):
                     raise RuntimeError(f"Not logged in — cannot fetch {label} page")
+                if page_num == 1:
+                    shown_pages = _highest_linked_page(doc, url)
+                _warn_past_last_page(label, page_num, shown_pages)
 
                 page_entries = _account_page_entries(doc)
                 new_on_page = [(slug, title) for slug, title in page_entries if slug_key(slug) not in list_slugs]
@@ -2363,10 +2418,13 @@ class AniWorldScraper:
                     )
 
                 if _first(doc, _XP_PAGINATION_NEXT) is None:
+                    if _highest_linked_page(doc, url) > page_num:
+                        raise RuntimeError(
+                            f"{label} page {page_num} links to later pages, but not through a 'next' link"
+                            " this program recognises (the site's pager changed), so the list is incomplete"
+                        )
                     break
                 page_num += 1
-                if page_num > _ACCOUNT_MAX_PAGES:
-                    raise RuntimeError(f"{label} has more than {_ACCOUNT_MAX_PAGES} pages, so the list is incomplete")
 
             count_after = len(series_list)
             print(f"  ✓ {label}: {count_after - count_before} anime found")

@@ -353,17 +353,31 @@ class TestLogin(unittest.TestCase):
             asyncio.run(go())
 
 
-def _account_page(slugs, next_page=None):
+def _account_page(slugs, next_page=None, pager="pagination", prev_page=None):
     cards = "".join(
         f'<div class="card cover-card"><a href="/anime/{s}"></a><h6 class="show-title" title="{s.upper()}">'
         f"{s.upper()}</h6></div>"
         for s in slugs
     )
-    nxt = (
-        f'<ul class="pagination"><li><a rel="next" href="https://aniworld.to/x?page={next_page}">›</a></li></ul>'
-        if next_page
-        else ""
-    )
+    base = "https://aniworld.to/account/subscribed"
+    prev = f'<li><a class="pager-btn" rel="prev" href="{base}?page={prev_page}">‹</a></li>' if prev_page else ""
+    nxt = ""
+    if next_page and pager == "pagination":
+        # The relaunch's pager (2026-12-01), still s.to's.
+        nxt = f'<ul class="pagination"><li><a rel="next" href="https://aniworld.to/x?page={next_page}">›</a></li></ul>'
+    elif next_page and pager == "pager":
+        # aniworld's pager since December 2026, as the live page has it.
+        nxt = (
+            f'<div class="account-list-footer__pager"><nav class="pager"><ul class="pager-list d-none d-lg-flex">'
+            f'{prev}<li><a class="pager-btn" href="{base}?page={next_page}">{next_page}</a></li>'
+            f'<li><a class="pager-btn" href="{base}?page={next_page}" rel="next" aria-label="Weiter">›</a></li>'
+            f"</ul></nav></div>"
+        )
+    elif next_page:
+        # Some later pager whose "next" link this code does not know.
+        nxt = f'<div class="pages-v3"><a class="page-jump" href="{base}?page={next_page}">{next_page}</a></div>'
+    elif prev:
+        nxt = f'<nav class="pager"><ul class="pager-list">{prev}</ul></nav>'
     return f"<html><body>{LOGGED_IN}{nxt}{cards}</body></html>"
 
 
@@ -375,6 +389,7 @@ class TestPagedAccountLists(unittest.TestCase):
 
     def _fetch(self, pages):
         requested = []
+        self.output = io.StringIO()
 
         def handler(request: httpx.Request) -> httpx.Response:
             requested.append(str(request.url).replace("https://aniworld.to", ""))
@@ -385,10 +400,45 @@ class TestPagedAccountLists(unittest.TestCase):
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
                 scraper = sc.AniWorldScraper()
                 scraper.site_url = "https://aniworld.to"
-                with redirect_stdout(io.StringIO()):
+                with redirect_stdout(self.output):
                     return await scraper._get_account_series(client, source="subscribed")
 
         return asyncio.run(go()), requested
+
+    @staticmethod
+    def _pages(last, shown):
+        """Pages 1..last in the new pager, page 1's showing `shown` as the last page."""
+        pages = {}
+        for n in range(1, last + 1):
+            key = "/account/subscribed" if n == 1 else f"/account/subscribed?page={n}"
+            pages[key] = _account_page(
+                [f"s{n}"], next_page=n + 1 if n < last else None, pager="pager", prev_page=n - 1 or None
+            )
+        jump = f'<a class="pager-btn" href="https://aniworld.to/account/subscribed?page={shown}">{shown}</a>'
+        pages["/account/subscribed"] = pages["/account/subscribed"].replace("</body>", f"{jump}</body>")
+        return pages
+
+    def test_there_is_no_page_limit_only_a_warning_past_the_last_page(self):
+        series, requested = self._fetch(self._pages(last=15, shown=2))
+        self.assertEqual(len(series), 15)
+        self.assertEqual(requested[-1], "/account/subscribed?page=15")
+        warnings = [line for line in self.output.getvalue().splitlines() if "pager showed 2 pages" in line]
+        # Page 3, then every 10 pages: 13.
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("page 3,", warnings[0])
+        self.assertIn("page 13,", warnings[1])
+
+    def test_a_list_within_its_last_page_says_nothing(self):
+        series, _ = self._fetch(self._pages(last=4, shown=4))
+        self.assertEqual(len(series), 4)
+        self.assertNotIn("pager showed", self.output.getvalue())
+
+    def test_ctrl_c_stays_a_pause_and_does_not_cut_the_list_short(self):
+        # A pause request is not looked at while the list is read, not even
+        # past the last page: it takes effect afterwards, as it always has.
+        with mock.patch.object(sc.AniWorldScraper, "_check_pause", return_value=True):
+            series, _ = self._fetch(self._pages(last=6, shown=2))
+        self.assertEqual(len(series), 6)
 
     def test_every_page_is_read(self):
         series, requested = self._fetch(
@@ -405,6 +455,51 @@ class TestPagedAccountLists(unittest.TestCase):
         page = _account_page(["a", "b"], next_page=2)
         with self.assertRaises(RuntimeError):
             self._fetch({"/account/subscribed": page, "/account/subscribed?page=2": page})
+
+    def test_the_pager_aniworld_uses_since_december_is_followed(self):
+        # The pager that replaced ul.pagination. Not seeing its "next" link
+        # read page 1 alone: 25 of ~690 subscriptions.
+        series, requested = self._fetch(
+            {
+                "/account/subscribed": _account_page(["a", "b"], next_page=2, pager="pager"),
+                "/account/subscribed?page=2": _account_page(["c"], next_page=3, pager="pager", prev_page=1),
+                "/account/subscribed?page=3": _account_page(["d"], pager="pager", prev_page=2),
+            }
+        )
+        self.assertEqual([s["link"] for s in series], ["/anime/a", "/anime/b", "/anime/c", "/anime/d"])
+        self.assertEqual(requested[-1], "/account/subscribed?page=3")
+
+    def test_a_pager_this_code_does_not_know_is_not_a_last_page(self):
+        with self.assertRaises(RuntimeError) as caught:
+            self._fetch({"/account/subscribed": _account_page(["a", "b"], next_page=2, pager="unknown")})
+        self.assertIn("pager", str(caught.exception))
+
+    def test_a_last_page_linking_back_is_still_the_last(self):
+        series, requested = self._fetch(
+            {
+                "/account/subscribed": _account_page(["a"], next_page=2, pager="pager"),
+                "/account/subscribed?page=2": _account_page(["b"], pager="pager", prev_page=1),
+            }
+        )
+        self.assertEqual([s["link"] for s in series], ["/anime/a", "/anime/b"])
+        self.assertEqual(len(requested), 2)
+
+
+class TestHighestLinkedPage(unittest.TestCase):
+    URL = "https://aniworld.to/account/subscribed?page=2"
+
+    def _highest(self, links):
+        doc = sc.make_doc("<html><body>" + "".join(f'<a href="{h}">x</a>' for h in links) + "</body></html>")
+        return sc._highest_linked_page(doc, self.URL)
+
+    def test_relative_and_absolute_links_to_the_same_list_count(self):
+        self.assertEqual(self._highest(["?page=3", "/account/subscribed?page=28", "?page=1"]), 28)
+
+    def test_another_lists_pages_do_not(self):
+        self.assertEqual(self._highest(["/account/watchlist?page=9", "/animes?page=4"]), 0)
+
+    def test_a_page_value_that_is_not_a_number_is_ignored(self):
+        self.assertEqual(self._highest(["?page=last", "?page="]), 0)
 
 
 class TestGenreKeysKeepTheirOldSpelling(unittest.TestCase):
