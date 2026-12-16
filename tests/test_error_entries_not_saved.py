@@ -112,7 +112,6 @@ class TestErrorEntriesAreNotSaved(unittest.TestCase):
         manager = im.IndexManager(self.index_file)
         with (
             mock.patch.object(im, "_prompt_change_confirmations", return_value=dict(ALLOW_EVERYTHING)),
-            mock.patch.object(im, "_prompt_episode_mismatches", return_value=(True, None)),
             mock.patch("builtins.input", return_value="y"),
         ):
             return im.confirm_and_save_changes(new_data, "test run", manager)

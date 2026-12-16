@@ -12,7 +12,10 @@ Uses **httpx** (no browser needed) with a multi-session architecture for fast, p
 - **Smart per-series ETA estimation** — each series stores its own `avg_scrape_seconds` (exponential moving average for ETA prediction) and `scrape_duration_seconds` (actual duration of the most recent scrape) in the index. ETA is predicted by summing those per-series averages for the remaining work, then blended with the live session rate (historical 85%→45% as progress increases). Because the database is stable, per-series history is the best predictor.
 - **Checkpoint & resume** — automatically saves progress every 25 anime; resume after interruptions (Ctrl+C safe)
 - **New anime detection** — detects newly added anime on your account and lists them before scraping
-- **Vanished anime detection** — alerts when anime disappear from your account
+- **Site changes on one screen** — after a full or new-only scrape, the anime the site added, the ones it no longer
+  lists and the ones it renamed at the same link are shown together and applied with one `y`; `n` leaves the index
+  unchanged and the next scrape shows them again. A anime missing from the site's list has its own page checked
+  first, and one whose page still opens is kept. What was removed is listed in `data/vanished_series_report.json`
 - **Subscription & watchlist tracking** — scrapes subscription/watchlist status and detects changes
 - **Language detection** — tracks available languages per episode (German dub, German sub, English sub)
 - **Bilingual episode titles** — stores both German and English titles per episode
@@ -31,7 +34,7 @@ Uses **httpx** (no browser needed) with a multi-session architecture for fast, p
 - **Smart genre picker** — used by option 7 and 8: type a few characters to filter the genre list,
   press Tab to cycle matches, Enter to confirm, or type `0`/`back` to return. No scroll menu, no external
   prompt toolkit required
-- **Data integrity checks** — detects episode count drops, season removals, watched-status corruption, and title changes before merging; offers to delete & rescrape critical series
+- **Change review** — new episodes, watched-status changes and removed episodes or seasons are listed by category and saved only after your `y`
 - **Atomic file writes** — all JSON writes use temp file + replace to prevent corruption
 - **Rotating log files** — 10 MB per file, 5 backups
 
