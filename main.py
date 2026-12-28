@@ -43,7 +43,7 @@ from src.index_manager import (
     confirm_and_save_changes,
     get_episode_counts,
 )
-from src.scraper import AniWorldScraper, ScrapingPausedError
+from src.scraper import AniWorldScraper, ScrapingPausedError, SiteRequestError
 from src.slug import slug_keys
 from src.term import cinput as input
 from src.term import cprint as print
@@ -1257,6 +1257,16 @@ def _suggest_something_to_watch(idx_mgr: _IndexLike | None = None):
     print("\n  Copy a link and open it in your browser to check it out.")
 
 
+def _print_paused(scraper):
+    """Say that a run was paused, and whether it can be resumed."""
+    if scraper is not None and scraper.resumable:
+        print("\n⚠ Scraping was paused — checkpoint preserved for resume.")
+    elif scraper is not None and not scraper.checkpointing:
+        print("\n⚠ Scraping was paused — this kind of run keeps no checkpoint; start it again to finish.")
+    else:
+        print("\n⚠ Scraping was paused — there is nothing to resume yet; start it again.")
+
+
 def _run_scrape_and_save(
     run_kwargs,
     description,
@@ -1348,10 +1358,8 @@ def _run_scrape_and_save(
         # paused run the user still means to resume.
         if not scraper.paused:
             scraper.clear_checkpoint()
-        elif scraper.checkpointing:
-            print("\n⚠ Scraping was paused — checkpoint preserved for resume.")
         else:
-            print("\n⚠ Scraping was paused — this kind of run keeps no checkpoint; start it again to finish.")
+            _print_paused(scraper)
 
         if scraper.failed_links:
             print(f"\n⚠ {len(scraper.failed_links)} anime failed during scraping.")
@@ -1363,7 +1371,7 @@ def _run_scrape_and_save(
         return scraper
     except ScrapingPausedError:
         # Scraper has already saved the checkpoint when paused.
-        print("\n⚠ Scraping was paused — checkpoint preserved for resume.")
+        _print_paused(scraper)
         logger.info("%s paused — returning to menu", description)
         if scraper is not None and scraper.failed_links:
             print(f"\n⚠ {len(scraper.failed_links)} anime failed.")
@@ -1375,7 +1383,7 @@ def _run_scrape_and_save(
             # prompt or during the second read. The index keeps what was
             # saved before, and the finished scrape stays in its checkpoint.
             print("\n⚠ Save interrupted by Ctrl+C -- nothing more is saved.")
-            if scraper is not None and scraper.checkpointing:
+            if scraper is not None and scraper.resumable:
                 print("→ The scrape is kept in its checkpoint; resume it to come back to the save.")
             logger.info("%s: save interrupted by Ctrl+C", description)
             return scraper
@@ -1392,8 +1400,10 @@ def _run_scrape_and_save(
             print(f"\n⚠ {len(scraper.failed_links)} anime failed.")
             print("→ Use option 6 (Retry failed series) to rescrape these later.")
         return scraper
-    except OSError as e:
+    except (OSError, SiteRequestError) as e:
         print(f"\n✗ Network error occurred: {str(e)}")
+        if scraper is not None and scraper.resumable:
+            print("→ What was scraped so far is kept in the checkpoint; run it again to resume.")
         logger.error("Network error in %s: %s", description, e)
     except Exception as e:
         print(f"\n✗ Unexpected error: {str(e)}")
