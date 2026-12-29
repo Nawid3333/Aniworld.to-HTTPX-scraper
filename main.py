@@ -47,6 +47,7 @@ from src.scraper import (
     UNKNOWN_CHECKPOINT_MODE,
     UNREADABLE_CHECKPOINT,
     AniWorldScraper,
+    CheckpointUnreadableError,
     ScrapingPausedError,
     SiteRequestError,
     error_text,
@@ -1430,6 +1431,10 @@ def _run_scrape_and_save(
             print(f"\n⚠ {len(scraper.failed_links)} anime failed.")
             print("→ Use option 6 (Retry failed series) to rescrape these later.")
         return scraper
+    except CheckpointUnreadableError:
+        # load_checkpoint logged the reason.
+        print("\n✗ The checkpoint could not be read, so nothing was scraped. It is left as it was.")
+        print(term.dim("  Try again; if it stays unreadable, the menu offers to discard it."))
     except (OSError, SiteRequestError) as e:
         print(f"\n✗ Network error occurred: {error_text(e)}")
         _print_resume_hint(scraper, "→ What was scraped so far is kept in the checkpoint; run it again to resume.")
