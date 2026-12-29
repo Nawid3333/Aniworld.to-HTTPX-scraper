@@ -305,6 +305,12 @@ def _log_traceback() -> None:
     logger.error("Traceback of that error:", exc_info=True, extra=term.FILE_ONLY)
 
 
+def _log_traceback_of_a_bug(exc: BaseException) -> None:
+    """_log_traceback, unless `exc` is an outage: its one line says it all."""
+    if not isinstance(exc, (SiteRequestError, httpx.HTTPError)):
+        _log_traceback()
+
+
 def _journal_path(checkpoint_file: str) -> str:
     """Where a checkpoint keeps the results its periodic saves have recorded."""
     return os.path.splitext(checkpoint_file)[0] + ".journal.jsonl"
@@ -1819,7 +1825,10 @@ class AniWorldScraper:
         try:
             atomic_write_json(self.failed_file, entries, backup=False)
         except Exception as e:
-            logger.error("Failed to save failed series: %s", e)
+            logger.error(
+                "The failed list could not be saved, so a retry will miss failures of this run: %s", error_text(e)
+            )
+            _log_traceback()
 
     def save_failed_series(self, replace=False):
         """Persist failed series list to disk.
@@ -2991,8 +3000,7 @@ class AniWorldScraper:
                         info.get("url", "?"),
                         error_text(exc),
                     )
-                    if not isinstance(exc, (SiteRequestError, httpx.HTTPError)):
-                        _log_traceback()
+                    _log_traceback_of_a_bug(exc)
                     result = self._error_result(info, f"unexpected error: {error_text(exc)}")
 
                 if result.get("_error"):
@@ -3270,8 +3278,12 @@ class AniWorldScraper:
             # to sign in for this second look must not take them down with it.
             # Raising here used to abort the whole run before the save, over
             # a check that only ever confirms what the first pass found.
-            logger.warning("Could not log in to re-check empty series: %s", exc)
-            print(term.warn(f"  ⚠ Could not log in to re-check them ({exc}); they keep the result of the first pass."))
+            logger.warning("Could not log in to re-check empty series: %s", error_text(exc))
+            print(
+                term.warn(
+                    f"  ⚠ Could not log in to re-check them ({error_text(exc)}); they keep the first pass's result."
+                )
+            )
             return list(empty)
         try:
             retried: list[dict] = []
@@ -3291,6 +3303,7 @@ class AniWorldScraper:
                         info.get("url", "?"),
                         error_text(exc),
                     )
+                    _log_traceback_of_a_bug(exc)
                     retried.append(s)
                     continue
                 if result.get("_error") or result.get("total_episodes", 0) == 0:
@@ -3709,7 +3722,7 @@ class AniWorldScraper:
             if empty:
                 still_empty = asyncio.run(self._rescrape_empty_series(empty))
                 if still_empty:
-                    print(term.danger(f"\n✗ {len(still_empty)} anime still have 0 episodes after re-scraping:"))
+                    print(term.danger(f"\n✗ {len(still_empty)} anime still count as having 0 episodes:"))
                     for s in still_empty:
                         print(term.err(f"  • {s['title']} → {s['url']}"))
 
@@ -3821,6 +3834,7 @@ class AniWorldScraper:
             return len(series), slugs
         except Exception as exc:
             logger.error("Error fetching catalogue info from %s: %s", site_url, error_text(exc))
+            _log_traceback_of_a_bug(exc)
             return None, set()
         finally:
             self.site_url = previous_site_url
@@ -4015,6 +4029,8 @@ class AniWorldScraper:
                     try:
                         result = await self._scrape_one_series(client, info, reuse_series_page=False)
                     except Exception as exc:  # pylint: disable=broad-exception-caught
+                        logger.error("Second read of %s failed: %s", url, error_text(exc), extra=term.FILE_ONLY)
+                        _log_traceback_of_a_bug(exc)
                         result = self._error_result(info, f"unexpected error: {error_text(exc)}")
                 tick()
                 return url, result
