@@ -3734,7 +3734,7 @@ class AniWorldScraper:
                 follow_redirects=True,
             ) as client:
                 resp = await client.get(_login_url(site_url))
-            ok = resp.status_code < 500 and _looks_like_login_page(resp.text)
+            ok = not _is_outage_status(resp.status_code) and _looks_like_login_page(resp.text)
             return {
                 "site_url": site_url,
                 "ok": ok,
