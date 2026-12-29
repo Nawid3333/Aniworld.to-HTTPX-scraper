@@ -668,6 +668,7 @@ def _probe_sites_before_scrape(scraper, idx_mgr=None):
 
 
 _MODE_LABELS = {
+    UNKNOWN_CHECKPOINT_MODE: "type not recorded",
     "all_series": "Scrape all anime (option 1)",
     "new_only": "Scrape NEW anime only (option 2)",
     "unwatched": "Scrape unwatched anime (option 3)",
