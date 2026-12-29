@@ -272,8 +272,8 @@ def _is_scrape_result(entry):
     already scraped, and wherever the results were keyed by title the stub
     came last and won: a six-episode series was offered as a replacement with
     no episodes, and the save would have added it to the index with none.
-    "_error" placeholders are not results either; they stand in for a series
-    that failed so a checkpoint stays complete.
+    "_error" placeholders are not results either; they mark a series that
+    failed, and a checkpoint leaves them out.
     """
     return isinstance(entry, dict) and not entry.get("_error") and isinstance(entry.get("seasons"), list)
 
@@ -2735,8 +2735,8 @@ def confirm_and_save_changes(new_data, description, index_manager, *, catalogue_
         were declined, could not be saved, or all wait on a second read that
         did not confirm them.
     """
-    # Drop the "_error" placeholders the scraper keeps in series_data so a
-    # checkpoint stays complete across a pause/resume. A series the index
+    # Drop the "_error" placeholders of failed series, should any be among the
+    # results. A series the index
     # already holds survives one either way -- the placeholder carries no
     # seasons, so _build_merged_data has nothing to merge and leaves the
     # stored entry alone. A series the index has *not* seen is the problem:

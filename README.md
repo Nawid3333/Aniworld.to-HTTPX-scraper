@@ -280,7 +280,7 @@ touch data/.pause_scraping          # Linux / macOS
 New-Item data\.pause_scraping -ItemType File   # PowerShell
 ```
 
-Active workers check for this file periodically and finish their current anime before stopping. Once at least one anime was scraped successfully, the checkpoint is saved so you can resume the run later. Delete the file to allow new scrapes to run.
+Active workers check for this file periodically and finish their current anime before stopping. Once at least one anime was scraped successfully, the checkpoint is saved so you can resume the run later; the run says so if that save fails. A run for a single link keeps no checkpoint. Delete the file to allow new scrapes to run.
 
 ## Episode 0 / Ignored Seasons
 
