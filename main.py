@@ -43,7 +43,14 @@ from src.index_manager import (
     confirm_and_save_changes,
     get_episode_counts,
 )
-from src.scraper import AniWorldScraper, ScrapingPausedError, SiteRequestError, error_text
+from src.scraper import (
+    UNKNOWN_CHECKPOINT_MODE,
+    UNREADABLE_CHECKPOINT,
+    AniWorldScraper,
+    ScrapingPausedError,
+    SiteRequestError,
+    error_text,
+)
 from src.slug import slug_keys
 from src.term import cinput as input
 from src.term import cprint as print
@@ -677,13 +684,19 @@ def _check_checkpoint(expected_mode):
     checkpoint_mode = AniWorldScraper.get_checkpoint_mode(DATA_DIR)
     if checkpoint_mode is None:
         return {"ok": True, "resume": False}
+    if checkpoint_mode == UNREADABLE_CHECKPOINT:
+        print("\n⚠ A checkpoint of an earlier run could not be read. A second try may work.\n")
+        if term.confirm(term.danger("Discard it and start fresh?") + term.dim(" (y/n): ")):
+            AniWorldScraper.discard_checkpoint(DATA_DIR)
+            return {"ok": True, "resume": False}
+        return {"ok": False, "resume": False}
 
     saved_label = _MODE_LABELS.get(checkpoint_mode, checkpoint_mode)
     expected_label = _MODE_LABELS.get(expected_mode, expected_mode)
 
     # discard_checkpoint removes the checkpoint's journal along with it, so a
     # later resume cannot pick up results from the run thrown away here.
-    if checkpoint_mode == expected_mode:
+    if checkpoint_mode in (expected_mode, UNKNOWN_CHECKPOINT_MODE):
         print(f'\n⚠ Checkpoint found from a previous "{saved_label}" run!\n')
         if term.confirm("Resume from checkpoint? (y/n): "):
             return {"ok": True, "resume": True}
